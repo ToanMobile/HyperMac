@@ -20,7 +20,11 @@ public final class PresenceLockManager: ObservableObject {
     @Published public var scheduleEndText: String
     @Published public var scheduleValidationError: String?
     @Published public private(set) var isInhibitedByHyperMac: Bool = false
-    @Published public private(set) var inhibitReason: String?
+    public var inhibitReason: String? {
+        isInhibitedByHyperMac
+            ? tr("Tạm nhường cho Màn hình ảo", "Deferred while Virtual Display is active")
+            : nil
+    }
     @Published public private(set) var isMigratingLegacy: Bool = false
     private final class RetirementGuard: @unchecked Sendable {
         private let lock = NSLock()
@@ -92,7 +96,6 @@ public final class PresenceLockManager: ObservableObject {
         )
     }
     private var userManuallyPaused = false
-    private var isCaffeinateActive = false
     private var isVirtualDisplayActive = false
 
     public convenience init() {
@@ -197,49 +200,28 @@ public final class PresenceLockManager: ObservableObject {
     }
 
     private func bindHyperMacInhibitors() {
-        isCaffeinateActive = CaffeinateManager.shared.isActive
+        // Caffeinate ("Chống sleep") prevents idle sleep only and does NOT conflict with Lock Screen.
+        // VirtualDisplayManager is already @MainActor, so observe synchronously with zero RunLoop hop
+        // to avoid racing an in-flight camera check.
         isVirtualDisplayActive = VirtualDisplayManager.shared.isVirtualDisplayActive
         recomputeInhibitState()
 
-        CaffeinateManager.shared.$isActive
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] active in
-                self?.updateInhibitors(caffeinate: active, virtualDisplay: self?.isVirtualDisplayActive ?? false)
-            }
-            .store(in: &cancellables)
-
         VirtualDisplayManager.shared.$isVirtualDisplayActive
             .dropFirst()
-            .receive(on: RunLoop.main)
             .sink { [weak self] active in
-                self?.updateInhibitors(caffeinate: self?.isCaffeinateActive ?? false, virtualDisplay: active)
+                self?.updateInhibitors(virtualDisplay: active)
             }
             .store(in: &cancellables)
     }
 
-    /// Exposed for unit testing Caffeinate / Virtual Display inhibit behavior.
-    public func updateInhibitors(caffeinate: Bool, virtualDisplay: Bool) {
-        isCaffeinateActive = caffeinate
+    /// Exposed for unit testing Virtual Display inhibit behavior.
+    public func updateInhibitors(virtualDisplay: Bool) {
         isVirtualDisplayActive = virtualDisplay
         recomputeInhibitState()
     }
 
     private func recomputeInhibitState() {
-        let shouldInhibit = isCaffeinateActive || isVirtualDisplayActive
-        let reason: String?
-        if isCaffeinateActive && isVirtualDisplayActive {
-            reason = tr("Tạm nhường cho Chống sleep & Màn hình ảo", "Deferred while Keep Awake & Virtual Display are active")
-        } else if isCaffeinateActive {
-            reason = tr("Tạm nhường cho Chống sleep màn", "Deferred while Keep Screen Awake is active")
-        } else if isVirtualDisplayActive {
-            reason = tr("Tạm nhường cho Màn hình ảo", "Deferred while Virtual Display is active")
-        } else {
-            reason = nil
-        }
-
-        isInhibitedByHyperMac = shouldInhibit
-        inhibitReason = reason
+        isInhibitedByHyperMac = isVirtualDisplayActive
 
         guard isStarted else { return }
         reconcileMonitorState()

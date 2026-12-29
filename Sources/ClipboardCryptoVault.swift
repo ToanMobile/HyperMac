@@ -1,6 +1,47 @@
 import Foundation
 import CryptoKit
+import IOKit
 import Security
+
+// MARK: - Hardware UUID Helper
+
+public enum HardwareDeviceID {
+    /// Returns a stable 64-char hex SHA-256 hash of macOS IOPlatformUUID (independent of iCloud/OS reinstall).
+    public static func current() -> String {
+        let rawUUID = readIOPlatformUUID() ?? readFallbackUUID()
+        let digest = SHA256.hash(data: Data("hypermac-v2:\(rawUUID)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func readIOPlatformUUID() -> String? {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching("IOPlatformExpertDevice")
+        )
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let cfVal = IORegistryEntryCreateCFProperty(
+            service,
+            kIOPlatformUUIDKey as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+        let s = (cfVal as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (s?.isEmpty == false) ? s : nil
+    }
+
+    private static func readFallbackUUID() -> String {
+        let key = "hypermac_fallback_device_uuid"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let generated = UUID().uuidString
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
+    }
+}
 
 public enum ClipboardVaultError: Error, Equatable {
     case keyUnavailable

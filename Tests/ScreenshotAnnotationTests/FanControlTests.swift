@@ -84,15 +84,63 @@ struct FanControlTests {
         #expect(hw.channels().allSatisfy { $0.manual == false })
     }
     @Test func rawHeatMissingAndStaleSamplesBlockManualWrites() {
-        for scenario in 0..<3 {
+        let hot = MockFans(); hot.peak = 100
+        let coreHot = FanControlCore(hardware: hot, attempts: 1, pause: {})
+        #expect(coreHot.apply(ratio: 0.5, channels: hot.channels(), token: coreHot.begin()) == .unsafeTemperature)
+        #expect(!hot.events.contains { $0.hasPrefix("set/") })
+
+        for scenario in 0..<2 {
             let hw = MockFans()
-            if scenario == 0 { hw.peak = 100 }
-            if scenario == 1 { hw.noTemperature = true }
-            if scenario == 2 { hw.age = 20 }
+            if scenario == 0 { hw.noTemperature = true }
+            if scenario == 1 { hw.age = 20 }
             let core = FanControlCore(hardware: hw, attempts: 1, pause: {})
-            #expect(core.apply(ratio: 0.5, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
+            #expect(core.apply(ratio: 0.5, channels: hw.channels(), token: core.begin()) == .missingSensor)
+            #expect(core.apply(ratio: 1.0, channels: hw.channels(), token: core.begin()) == .missingSensor)
             #expect(!hw.events.contains { $0.hasPrefix("set/") })
         }
+    }
+
+    @Test func highCoolingWorksUpTo104CAndHandles7199RoundingWithoutSlowingHotFan() {
+        // 1. 92°C and 96°C allow high cooling (>= 80%, including 7199 RPM rounding), while low speed (50%) is blocked at 96°C
+        let hw = MockFans(count: 1)
+        hw.replaceChannels([FanChannel(id: 0, minimum: 1200, maximum: 7199, actual: 4500, target: 0, manual: false)])
+        hw.peak = 92
+        let core = FanControlCore(hardware: hw, attempts: 1, pause: {})
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied)
+
+        hw.peak = 96
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied)
+        #expect(core.apply(ratio: 0.5, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
+
+        // 2. At 96°C, requesting 80% when macOS is ALREADY spinning at 6800 RPM (> target + 200) is blocked (never slows hot fan)
+        hw.changeTelemetry(actual: 6800)
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
+        #expect(core.apply(ratio: 1.0, channels: hw.channels(), token: core.begin()) == .applied)
+
+        // 3. >= 105°C blocks even 100%
+        hw.peak = 105
+        #expect(core.apply(ratio: 1.0, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
+    }
+
+    @Test func sensorQuorumToleratesTwoGlitchesAndRejectsHotspotInflationOrGPUOutage() {
+        // 18 sensors (10 CPU + 8 GPU): 2 missing CPU + 2 missing GPU still yields fresh peak
+        #expect(FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: 10, cpuSamples: [80, 82, 85, 87, 88, 89.5, 84, 83],
+            gpuTotal: 8, gpuSamples: [72, 73, 74, 75, 76, 79],
+            hotspotSamples: [70]
+        ) == 89.5)
+        // 3 missing CPU -> fail-closed nil even with many hotspot readings
+        #expect(FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: 10, cpuSamples: [80, 82, 85, 87, 88, 89, 84],
+            gpuTotal: 8, gpuSamples: [72, 73, 74, 75, 76, 79, 77, 78],
+            hotspotSamples: [70, 71, 72, 73, 74]
+        ) == nil)
+        // Complete GPU outage -> fail-closed nil
+        #expect(FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: 10, cpuSamples: Array(repeating: 80.0, count: 10),
+            gpuTotal: 8, gpuSamples: [],
+            hotspotSamples: [70]
+        ) == nil)
     }
     @Test func staleQueuedCommandsNeverTouchHardware() {
         let hw = MockFans()
@@ -257,5 +305,108 @@ struct FanControlTests {
         fanless.setPopoverVisible(true)
         #expect(!fanless.isAvailable)
         #expect(!fanless.isPolling)
+    }
+
+    @Test @MainActor func thermalBoostConfigDefaultsTriggersRampsDownAndRespectsUserOverride() async throws {
+        // 1. Default config is enabled: >90°C -> 7000 RPM, release at <=85°C, persisted in isolated defaults
+        let suite = "com.opensource.hypermac.tests.fanboost.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let defCfg = FanThermalBoostConfig.load(from: defaults)
+        #expect(defCfg.isEnabled == true)
+        #expect(defCfg.triggerTempC == 90)
+        #expect(defCfg.targetRPM == 7000)
+        #expect(defCfg.releaseTempC == 85)
+
+        let hw = MockFans() // unequal maxima: [6000, 7000]
+        let manager = FanManager(hardware: hw, start: false, defaults: defaults, thermalBoostConfig: defCfg)
+        manager.checkHelper()
+        try await wait { manager.fanCount == 2 && manager.isHelperReady }
+        #expect(manager.isPolling) // background monitoring active while boost enabled
+
+        // 2. Peak 92°C (> 90°C) triggers ThermalBoost with per-fan clamped absolute RPM ([6000, 7000])
+        hw.peak = 92
+        manager.poll()
+        try await wait { manager.mode == .thermalBoost && !manager.isBusy }
+        #expect(hw.channels().map(\.target) == [6000, 7000])
+
+        // 3. Inside hysteresis band (88°C > 85°C) stays boosted; editing RPM to 5000 clamps per-fan to [5000, 5000]
+        hw.peak = 88
+        manager.setThermalBoostTargetRPM(5000)
+        try await wait { !manager.isBusy && hw.channels().map(\.target) == [5000, 5000] }
+        #expect(manager.mode == .thermalBoost)
+        #expect(FanThermalBoostConfig.load(from: defaults).targetRPM == 5000)
+
+        // 4. Cooling to <= 85°C automatically ramps back down to System
+        hw.peak = 85
+        manager.poll()
+        try await wait { manager.mode == .system && !manager.isBusy }
+        #expect(hw.channels().allSatisfy { $0.manual == false })
+
+        // 5. Clicking System during active boost at 92°C suppresses re-boost until cooled to <= 85°C
+        hw.peak = 92
+        manager.poll()
+        try await wait { manager.mode == .thermalBoost && !manager.isBusy }
+        manager.selectSystem()
+        try await wait { manager.mode == .system && !manager.isBusy }
+        manager.poll()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(manager.mode == .system) // stayed in System!
+
+        // Cooled to 84°C clears suppression -> next spike to 93°C boosts again
+        hw.peak = 84
+        manager.poll()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        hw.peak = 93
+        manager.poll()
+        try await wait { manager.mode == .thermalBoost && !manager.isBusy }
+
+        // 6. Turning Auto-Boost toggle OFF releases active boost and stops idle polling
+        manager.setThermalBoostEnabled(false)
+        try await wait { manager.mode == .system && !manager.isBusy }
+        #expect(!manager.isPolling)
+
+        // 7. Curve mode works cleanly at 92°C (default curve asks 100% at >= 86°C)
+        manager.curveProfile = .defaultProfile
+        hw.peak = 92
+        manager.selectCurve()
+        try await wait { manager.mode == .curve && !manager.isBusy && hw.channels().map(\.target) == [6000, 7000] }
+        #expect(hw.channels().map(\.target) == [6000, 7000])
+        manager.selectSystem()
+        try await wait { manager.mode == .system && !manager.isBusy }
+    }
+
+    @Test @MainActor func disablingBoostMidFlightCancelsWriteAndWriteFailureDoesNotRetryLoop() async throws {
+        let suite = "com.opensource.hypermac.tests.fanboostrace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hw = MockFans()
+        let began = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        hw.onSet = { id in
+            if id == 0 { began.signal(); _ = release.wait(timeout: .now() + 2) }
+        }
+        let manager = FanManager(hardware: hw, start: false, defaults: defaults, thermalBoostConfig: .defaultConfig)
+        manager.checkHelper()
+        try await wait { manager.fanCount == 2 && manager.isHelperReady }
+
+        hw.peak = 92
+        manager.poll()
+        try await wait { began.wait(timeout: .now()) == .success }
+        manager.setThermalBoostEnabled(false)
+        release.signal()
+        try await wait { !manager.isBusy && manager.mode == .system }
+        #expect(hw.channels().allSatisfy { $0.manual == false })
+
+        // Write failure suppresses repeated boost attempts on subsequent polls while still hot
+        hw.onSet = nil
+        hw.failSetID = 0
+        manager.setThermalBoostEnabled(true)
+        try await wait { !manager.isBusy && manager.errorMessage != nil }
+        let writesAfterFail = hw.events.filter { $0.hasPrefix("set/") }.count
+        manager.poll()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(hw.events.filter { $0.hasPrefix("set/") }.count == writesAfterFail)
     }
 }

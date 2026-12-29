@@ -160,6 +160,32 @@ private struct SMCSensorKey {
 /// `Tp02/Tp06/Tp0A/Tp0E/Tp0g/Tp0k/Tp0o/Tp0s` không phải nhân CPU và luôn cao hơn 15–20°C,
 /// làm "CPU nóng nhất" bị vọt ảo.
 /// Không cần root. Bố cục struct 80 byte theo `SMCKeyData_t` của smc.c.
+/// Pure, testable quorum evaluator for SMC fan-safety temperature readings.
+/// Counts CPU and GPU sensors independently (never mixing hotspot into CPU/GPU quorum) and tolerates
+/// at most 2 transient single-key glitches per group while remaining fail-closed if sensors drop out.
+enum FanSensorQuorum {
+    static func evaluateSafetyPeak(
+        cpuTotal: Int,
+        cpuSamples: [Double],
+        gpuTotal: Int,
+        gpuSamples: [Double],
+        hotspotSamples: [Double]
+    ) -> Double? {
+        guard cpuTotal > 0, !cpuSamples.isEmpty else { return nil }
+        let cpuMissing = max(0, cpuTotal - cpuSamples.count)
+        let maxAllowedCPUMissing = min(2, max(0, cpuTotal - 1))
+        guard cpuMissing <= maxAllowedCPUMissing else { return nil }
+
+        if gpuTotal > 0 {
+            guard !gpuSamples.isEmpty else { return nil }
+            let gpuMissing = max(0, gpuTotal - gpuSamples.count)
+            let maxAllowedGPUMissing = min(2, max(0, gpuTotal - 1))
+            guard gpuMissing <= maxAllowedGPUMissing else { return nil }
+        }
+        return (cpuSamples + gpuSamples + hotspotSamples).max()
+    }
+}
+
 private final class SMCTempReader {
     private var conn: io_connect_t = 0
     private var keys: [SMCSensorKey]?   // nil = chưa dò
@@ -328,11 +354,11 @@ private final class SMCTempReader {
         freshFanCPUPeak = nil
         freshFanHotspot = nil
         hasFanCPUSensors = (keys ?? []).contains { $0.group == .cpu }
-        var freshCritical: [Double] = []
         var freshCPUSamples: [Double] = []
+        var freshGPUSamples: [Double] = []
         var freshHotSamples: [Double] = []
-        var hasCPU = false
-        var missingCritical = false
+        var cpuTotal = 0
+        var gpuTotal = 0
         let sp78Type = Self.fourCC("sp78")
 
         for k in keys ?? [] {
@@ -349,24 +375,17 @@ private final class SMCTempReader {
                 if raw >= 10.0 && raw < 120.0 { sample = raw }
             }
             switch k.group {
-            case .cpu, .gpu:
-                if let sample {
-                    freshCritical.append(sample)
-                    if k.group == .cpu {
-                        hasCPU = true
-                        freshCPUSamples.append(sample)
-                    } else {
-                        freshHotSamples.append(sample)
-                    }
-                } else { missingCritical = true }
+            case .cpu:
+                cpuTotal += 1
+                if let sample { freshCPUSamples.append(sample) }
+            case .gpu:
+                gpuTotal += 1
+                if let sample { freshGPUSamples.append(sample) }
             case .hotspot:
-                if let sample {
-                    freshCritical.append(sample)
-                    freshHotSamples.append(sample)
-                }
+                if let sample { freshHotSamples.append(sample) }
             default: break
             }
-            // Cảm biến M2 thỉnh thoảng trả 0 / giá trị rác → giữ giá trị hợp lệ gần nhất (giống Stats).
+            // Cảm biến M2/M4 thỉnh thoảng trả 0 / giá trị rác → giữ giá trị hợp lệ gần nhất (giống Stats).
             if let sample { lastGood[k.code] = sample }
             guard let t = sample ?? lastGood[k.code] else { continue }
 
@@ -383,13 +402,17 @@ private final class SMCTempReader {
                 hot = max(hot, t)
             }
         }
-        if hasCPU && !missingCritical {
-            freshFanSafetyPeak = freshCritical.max()
-            if !freshCPUSamples.isEmpty {
-                freshFanCPUAvg = freshCPUSamples.reduce(0, +) / Double(freshCPUSamples.count)
-                freshFanCPUPeak = freshCPUSamples.max()
-            }
-            freshFanHotspot = (freshHotSamples + freshCPUSamples).max()
+        if let peak = FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: cpuTotal,
+            cpuSamples: freshCPUSamples,
+            gpuTotal: gpuTotal,
+            gpuSamples: freshGPUSamples,
+            hotspotSamples: freshHotSamples
+        ) {
+            freshFanSafetyPeak = peak
+            freshFanCPUAvg = freshCPUSamples.reduce(0, +) / Double(freshCPUSamples.count)
+            freshFanCPUPeak = freshCPUSamples.max()
+            freshFanHotspot = (freshHotSamples + freshGPUSamples + freshCPUSamples).max()
         }
         return (cpu, gpu, bat, nand, hot)
     }

@@ -41,7 +41,7 @@ public struct FanCurveNode: Codable, Equatable, Identifiable, Sendable {
 
     public init(id: UUID = UUID(), tempC: Double, speedPercent: Double) {
         self.id = id
-        self.tempC = min(max(tempC, 30), 89)
+        self.tempC = min(max(tempC, 30), 95)
         self.speedPercent = min(max(speedPercent, 0), 100)
     }
 }
@@ -118,6 +118,61 @@ public struct FanCurveProfile: Codable, Equatable, Sendable {
         let clean = FanCurveProfile(source: source, nodes: nodes)
         if let data = try? JSONEncoder().encode(clean) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+/// Cấu hình Tự động tăng quạt theo ngưỡng nhiệt độ:
+/// Khi nhiệt độ đỉnh vượt `triggerTempC` (mặc định > 90°C), tự động đẩy quạt lên `targetRPM`
+/// (mặc định 7,000 RPM) và tự trả về Hệ thống (giảm tốc độ quạt lại) khi mát xuống `<= releaseTempC`.
+public struct FanThermalBoostConfig: Codable, Equatable, Sendable {
+    public static let storageKey = "hypermac.fan.thermalBoost.v1"
+    public static let minTriggerTempC: Double = 60
+    public static let maxTriggerTempC: Double = 100
+    public static let minTargetRPM: Double = 3000
+    public static let maxTargetRPM: Double = 10000
+    public static let defaultHysteresisC: Double = 5
+
+    public var isEnabled: Bool
+    public var triggerTempC: Double
+    public var targetRPM: Double
+
+    public var releaseTempC: Double { triggerTempC - Self.defaultHysteresisC }
+
+    public static let defaultConfig = FanThermalBoostConfig(
+        isEnabled: true,
+        triggerTempC: 90,
+        targetRPM: 7000
+    )
+
+    public init(
+        isEnabled: Bool = true,
+        triggerTempC: Double = 90,
+        targetRPM: Double = 7000
+    ) {
+        self.isEnabled = isEnabled
+        let cleanTemp = triggerTempC.isFinite ? triggerTempC : 90
+        let cleanRPM = targetRPM.isFinite ? targetRPM : 7000
+        self.triggerTempC = min(max(cleanTemp.rounded(), Self.minTriggerTempC), Self.maxTriggerTempC)
+        self.targetRPM = min(max(cleanRPM.rounded(), Self.minTargetRPM), Self.maxTargetRPM)
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> FanThermalBoostConfig {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(FanThermalBoostConfig.self, from: data) else {
+            return .defaultConfig
+        }
+        return FanThermalBoostConfig(
+            isEnabled: decoded.isEnabled,
+            triggerTempC: decoded.triggerTempC,
+            targetRPM: decoded.targetRPM
+        )
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        let clean = FanThermalBoostConfig(isEnabled: isEnabled, triggerTempC: triggerTempC, targetRPM: targetRPM)
+        if let data = try? JSONEncoder().encode(clean) {
+            defaults.set(data, forKey: Self.storageKey)
         }
     }
 }

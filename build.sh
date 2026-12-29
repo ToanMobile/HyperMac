@@ -132,9 +132,9 @@ mkdir -p "${MACOS}" "${RESOURCES}"
 
 cp "$BINARY" "${MACOS}/"
 
-# Copy Resources (AppIcon.icns, cover.jpg, SMC tools, etc.)
+# Copy Resources (AppIcon.icns, SMC tools, etc.)
 if [ -d "Resources" ]; then
-    echo "🎨 Copying app resources (icons, cover image, SMC tools)..."
+    echo "🎨 Copying app resources (icons, SMC tools)..."
     cp -R Resources/* "${RESOURCES}/"
     chmod +x "${RESOURCES}/smc" "${RESOURCES}/displaycontrol-power" "${RESOURCES}/install-helper.sh" 2>/dev/null || true
 fi
@@ -202,6 +202,7 @@ if [[ -n "${SIGN_KEYCHAIN}" ]]; then
 fi
 # Không dùng -v: trên runner CI, cert tự ký không được trust nên -v (valid only)
 # sẽ báo 0 identity dù vẫn ký được. codesign chỉ cần identity + private key.
+SIGNED_WITH_IDENTITY=false
 if security find-identity -p codesigning "${FIND_ARGS[@]}" 2>/dev/null | grep -qF "${SIGN_IDENTITY}"; then
     echo "🔏 Code signing (${SIGN_IDENTITY})..."
     CODESIGN_ARGS=(--force --deep --sign "${SIGN_IDENTITY}" --identifier "com.opensource.hypermac")
@@ -209,6 +210,7 @@ if security find-identity -p codesigning "${FIND_ARGS[@]}" 2>/dev/null | grep -q
         CODESIGN_ARGS+=(--keychain "${SIGN_KEYCHAIN}")
     fi
     codesign "${CODESIGN_ARGS[@]}" "${APP_DIR}"
+    SIGNED_WITH_IDENTITY=true
 else
     echo "🔏 Code signing (ad-hoc — quyền Accessibility sẽ mất sau mỗi lần build)..."
     echo "   → Chạy ./scripts/setup-signing-identity.sh một lần để hết bị."
@@ -250,8 +252,16 @@ if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
             echo "❌ /Applications/HyperMac.app có CFBundleIdentifier='${EXISTING_ID}' (không phải com.opensource.hypermac) — hủy cài đặt." >&2
             exit 1
         fi
+        if [ "$SIGNED_WITH_IDENTITY" != "true" ] && [ "${HYPERMAC_ALLOW_ADHOC_INSTALL:-0}" != "1" ]; then
+            EXISTING_SIG="$(codesign -dv --verbose=4 /Applications/HyperMac.app 2>&1 || true)"
+            if grep -q "Authority=" <<< "$EXISTING_SIG"; then
+                echo "❌ /Applications/HyperMac.app đang dùng chứng chỉ ký hợp lệ nhưng bản build mới chỉ ký ad-hoc — hủy để không làm mất quyền TCC. (Đặt HYPERMAC_ALLOW_ADHOC_INSTALL=1 để ghi đè)." >&2
+                exit 1
+            fi
+        fi
     fi
 fi
+codesign --verify --deep --strict "${APP_DIR}"
 
 list_running_bundle_paths() {
     local bundle_id="$1"

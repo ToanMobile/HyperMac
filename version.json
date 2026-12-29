@@ -1,7 +1,0 @@
-{
-  "version": "2.0.7",
-  "name": "HyperMac v2.0.7",
-  "notes": "## HyperMac v2.0.7 (ToanMobile Fork)\n\n- Tích hợp bộ gõ Tiếng Việt Telex / Simple Telex / VNI dựa trên lõi VietTelex (`TelexCore`, MIT) với chế độ giữ từ tiếng Anh thông minh, sửa lỗi tự điền trình duyệt/Spotlight và phím tắt đổi nhanh `⌃⇧`.\n- Tích hợp tính năng Tự khóa màn hình theo Camera (`PresenceLock`) với khung giờ & thứ trong tuần (mặc định `T2–T6, 09:00–17:30`), tự di cư cấu hình từ bản PresenceLock độc lập và tự nhường quyền khi bật Chống sleep hoặc Màn hình ảo.\n",
-  "download_url": "https://github.com/ToanMobile/HyperMac/releases/download/v2.0.7/HyperMac.zip",
-  "html_url": "https://github.com/ToanMobile/HyperMac/releases/tag/v2.0.7"
-}

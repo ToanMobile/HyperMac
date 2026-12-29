@@ -4,7 +4,6 @@
 [![macOS 14 trở lên](https://img.shields.io/badge/macOS-14%2B-black.svg)](#tải-và-cài-đặt)
 [![Universal 2](https://img.shields.io/badge/Universal%202-Apple%20Silicon%20%2F%20Intel-blue.svg)](#tải-và-cài-đặt)
 [![GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Donate](https://img.shields.io/badge/Donate-Ủng%20hộ-ff69b4.svg)](#-ủng-hộ-phát-triển-donate)
 
 HyperMac (fork `ToanMobile/HyperMac`) gom các tiện ích thường dùng vào một biểu tượng `⌘` trên thanh menu: bộ gõ Tiếng Việt Telex/Simple Telex/VNI (lõi [VietTelex](https://github.com/ptrinh/VietTelex) MIT), tự khóa màn hình theo camera khi rời bàn (`PresenceLock`), chia cửa sổ, chuyển cửa sổ bằng AltTab, quản lý clipboard, chụp màn hình và quét chữ, chỉnh màn hình, theo dõi phần cứng và dọn dẹp tệp.
 
@@ -20,10 +19,6 @@ HyperMac (fork `ToanMobile/HyperMac`) gom các tiện ích thường dùng vào 
 
 Bạn có thể dùng `SHA256SUMS.txt` trên cùng trang phát hành để đối chiếu bộ cài. Chạy `shasum -a 256 HyperMac.zip` (hoặc thay bằng `HyperMac.dmg`) tại thư mục tải về và so sánh với dòng tương ứng.
 
-### Cập nhật
-
-Trong app, chọn **Cập nhật → Cập nhật ngay** khi có bản mới. Nếu đang dùng bản trả phí v2.0.0 hoặc cần cập nhật thủ công, hãy thoát HyperMac rồi thay `HyperMac.app` trong **Applications** bằng bản mới. Giữ dữ liệu ứng dụng để giữ cài đặt và mã bản quyền cũ phục vụ hoàn tiền.
-
 ## Quyền và dữ liệu
 
 HyperMac hiển thị tình trạng cấp quyền trong tab **Màn hình**. Bạn có thể chọn quyền dựa trên tính năng mình dùng:
@@ -37,7 +32,7 @@ HyperMac hiển thị tình trạng cấp quyền trong tab **Màn hình**. Bạ
 | **Helper phần cứng (SMC)** | Điều khiển quạt và các chế độ giới hạn sạc cần ghi vào SMC. Cài helper cần xác thực quản trị. | Các chế độ cần helper không hoạt động. Khả năng giới hạn sạc qua hệ thống còn tùy máy. |
 | **Tự động hóa (Automation)** | Một số thao tác của Dọn dẹp thông qua Finder. | Những thao tác cần Finder có thể không thực hiện được. |
 
-OCR chạy trên máy qua Apple Vision. Lịch sử clipboard được lưu và mã hóa cục bộ. HyperMac có thể kiểm tra bản mới trên GitHub khi khởi động. Bạn có thể tắt tùy chọn này trong mục **Cập nhật**. Từ v2.0.1, app không đồng bộ với dịch vụ cấp phép cũ.
+OCR chạy trên máy qua Apple Vision. Lịch sử clipboard được lưu và mã hóa cục bộ. Ứng dụng không kiểm tra cập nhật nền hay gửi dữ liệu ra ngoài.
 
 ## Tính năng và phím tắt
 
@@ -60,19 +55,12 @@ Bạn có thể đổi phím tắt trong tab **Phím tắt**. Một số tổ h�
 | Mở lại màn hình tích hợp | `⌃⌥⌘1` |
 
 - **Bộ gõ Tiếng Việt (VietTelex Core · MIT):** Hỗ trợ Telex, Simple Telex và VNI, tự giữ từ tiếng Anh & code, sửa lỗi tự điền trên Chrome/Safari/Excel/Spotlight, tự nhường khi phát hiện nguồn gõ Tiếng Việt của macOS hoặc ứng dụng bộ gõ ngoài và tự bỏ qua trên các ứng dụng Remote Desktop / VM. Chọn nguồn gõ bàn phím **ABC** trên macOS để sử dụng không bị gõ đúp.
-- **Tự khóa màn hình theo Camera (PresenceLock):** Sau khi bàn phím và chuột đứng yên đủ số giây cấu hình (mặc định 5s), kiểm tra khuôn mặt/thân trên cục bộ bằng Apple Vision và tự khóa màn hình (`⌘⌃Q`) khi bạn rời bàn. Hỗ trợ khung giờ hành chính (mặc định `09:00–17:30`), chọn thứ trong tuần (`T2–T6`), tự động tạm nhường khi bật Chống sleep (`Caffeinate`) hoặc Màn hình ảo.
+- **Tự khóa màn hình theo Camera (PresenceLock):** Sau khi bàn phím và chuột đứng yên đủ số giây cấu hình (mặc định 5s), kiểm tra khuôn mặt/thân trên cục bộ bằng Apple Vision và tự khóa màn hình (`⌘⌃Q`) khi bạn rời bàn. Hỗ trợ khung giờ hành chính (mặc định `09:00–17:30`), chọn thứ trong tuần (`T2–T6`), hoạt động độc lập với Chống sleep (`Caffeinate`) và chỉ tạm nhường khi bật Màn hình ảo.
 - **Cửa sổ và Finder:** Chọn **Giữ kích thước** hoặc **Co giãn theo màn hình** trong **Phím tắt → Chia cửa sổ**. Khi bật tính năng Cắt/Dán Finder, dùng `⌘X` rồi `⌘V` để di chuyển tệp.
 - **Clipboard và ảnh chụp:** Tìm kiếm, ghim và dán từ lịch sử clipboard. Trình chụp màn hình hỗ trợ vẽ, chèn chữ, làm mờ kiểu pixel và hoàn tác.
 - **Màn hình:** Chỉnh độ phân giải và tần số quét trong các chế độ macOS hỗ trợ, chỉnh sáng màn ngoài qua gamma, ngắt mềm màn và tạo màn hình ảo, gồm cấu hình ultrawide.
 - **Phần cứng và âm thanh:** Xem nhiệt độ, mức sử dụng tài nguyên và tốc độ chép tệp. Trên phần cứng tương thích có thể chỉnh quạt, đặt giới hạn sạc hoặc sạc đầy tạm thời. Việc giữ ngưỡng sạc khi ngủ phụ thuộc cơ chế máy hỗ trợ. Bộ trộn âm lượng cho phép chỉnh và tắt âm từng ứng dụng.
 - **Tiện ích khác:** Giữ máy thức, gom biểu tượng thanh menu, dọn cache, tìm tệp lớn và gỡ ứng dụng. Xem danh sách mục đã chọn trước khi dọn.
-
-## Báo lỗi và hoàn tiền
-
-- **Báo lỗi:** Bấm **Báo lỗi** cạnh **Hoàn tiền** hoặc mở [biểu mẫu báo lỗi](https://forms.gle/4xGBf4F5AsW4gajb8). Gửi mẫu Mac, phiên bản macOS và HyperMac, các bước tái hiện và thông báo lỗi nếu có.
-- **Hoàn tiền v2.0.0:** Mở **Hoàn tiền → Sao chép mã → Điền link hoàn tiền**, hoặc mở [biểu mẫu hoàn tiền](https://forms.gle/qwS6U2UKSDUfdHGeA). HyperMac đọc mã đã lưu trên máy, kể cả khi mã hết hạn. Nếu đã mua nhưng không còn mã, liên hệ tác giả để đối chiếu giao dịch.
-
-Biểu mẫu Google có thể yêu cầu đăng nhập. Chỉ gửi mã bản quyền và thông tin hoàn tiền qua kênh dành cho hoàn tiền.
 
 ## Tự biên dịch
 
@@ -92,8 +80,8 @@ Gói build nằm trong `build/`. Tùy chọn `--no-run` chỉ đóng gói. Để
 ### [v2.0.7]
 
 - **Bộ gõ Tiếng Việt (Telex / Simple Telex / VNI):** Tích hợp trực tiếp lõi `TelexCore` từ [ptrinh/VietTelex](https://github.com/ptrinh/VietTelex) (MIT) cùng cơ chế sửa tự điền & phím tắt `⌃⇧` tham khảo từ [ninhhaidang/dkey](https://github.com/ninhhaidang/dkey) (MIT), hiển thị huy hiệu `V` / `E` trên thanh menu, tự phát hiện xung đột nguồn gõ / bộ gõ ngoài và tự bỏ qua ứng dụng Remote Desktop / VM.
-- **Tự khóa màn hình theo Camera (PresenceLock):** Gộp hoàn chỉnh tính năng tự khóa màn hình theo camera + lịch hoạt động theo giờ và thứ trong tuần (`T2–T6`) vào tab Phím tắt, tự di trú cài đặt từ bản `PresenceLock.app` độc lập và tạm nhường khi bật Chống sleep hoặc Màn hình ảo.
-- **Cập nhật & cấp phép:** Chuyển kênh cập nhật và manifest về fork `ToanMobile/HyperMac`, bổ sung mục quyền Camera trong Trung tâm Cấp quyền và tệp `THIRD_PARTY_NOTICES.md`.
+- **Tự khóa màn hình theo Camera (PresenceLock):** Gộp hoàn chỉnh tính năng tự khóa màn hình theo camera + lịch hoạt động theo giờ và thứ trong tuần (`T2–T6`) vào tab Phím tắt, tự di trú cài đặt từ bản `PresenceLock.app` độc lập, hoạt động bình thường khi bật Chống sleep và chỉ tạm nhường khi bật Màn hình ảo.
+- **Quạt & tối giản giao diện:** Bổ sung tự tăng quạt theo ngưỡng nhiệt độ (mặc định `> 90°C` đẩy `7,000 RPM`, tự hạ về Hệ thống khi mát lại), sửa ngưỡng an toàn cảm biến trên Apple Silicon, gỡ toàn bộ mục Donate / Hoàn tiền / Báo lỗi / Tác giả / tự cập nhật khỏi giao diện và bổ sung `THIRD_PARTY_NOTICES.md`.
 
 ### [v2.0.6]
 
@@ -319,29 +307,6 @@ Gói build nằm trong `build/`. Tùy chọn `--no-run` chỉ đóng gói. Để
   - Thêm mục **Tự động xoá** theo tuổi: Không / 7 / 30 / 90 ngày.
   - Thêm nút **Dọn ngay** và **Xoá tất cả** (giữ mục đã ghim).
 - **Phím tắt Clipboard hoạt động chuẩn xác:** `1–9` dán nhanh, `↑/↓` di chuyển, `↵` dán mục đang chọn, `⌥P` ghim, `⌥⌫` xoá.
-
----
-
-## 💖 Ủng Hộ Phát Triển (Donate)
-
-HyperMac là dự án phần mềm mã nguồn mở hoàn toàn **miễn phí** và phi lợi nhuận. Nếu HyperMac giúp ích cho công việc và trải nghiệm sử dụng máy Mac hàng ngày của bạn, việc gửi tặng tác giả một ly cà phê là nguồn động viên vô cùng to lớn để mình tiếp tục duy trì và nâng cấp phần mềm! ☕✨
-
-<div align="center">
-
-<img src="Resources/donate_qr.jpg" alt="Mã QR Donate HyperMac" width="260" style="border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.12);" />
-
-<br/>
-
-**Nguyễn Khắc Đại**  
-*Quét mã bằng mọi ứng dụng ngân hàng / ví điện tử*
-
-> *"Thật sự cảm ơn bạn đã nhấn vào nút này, từ tận đáy lòng, mình luôn trân trọng số tiền mọi người ủng hộ kể cả ít hay nhiều, điều đó cho mình một động lực rất lớn để tiếp tục phát triển phần mềm này.*  
-> *Mình xin chân thành cảm ơn tấm lòng của mọi người 😊😊😊.*  
-> *Nếu được, rất mong bạn có thể nhắn cho mình thông tin donate qua FB để mình có thể gửi lời cảm ơn trực tiếp đến bạn ❤️"*
-
-[![Nhắn tin Facebook cho tác giả](https://img.shields.io/badge/💬_Nhắn_tin_qua_Facebook_cho_tác_giả-1877F2?style=for-the-badge&logo=facebook&logoColor=white)](https://dub.sh/tL0ar4i)
-
-</div>
 
 ---
 

@@ -13,6 +13,7 @@ struct FanControlCardView: View {
                 if fan.mode == .curve || fan.isCurveEditorExpanded {
                     curveSection
                 }
+                thermalBoostSection
                 sliderRow
                 statusRow
             }
@@ -90,7 +91,7 @@ struct FanControlCardView: View {
                 Image(systemName: "chart.xyaxis.line")
                     .font(.system(size: FS.caption, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                Text(tr("Đường cong quạt (Pro)", "Fan Curve (Pro)"))
+                Text(tr("Đường cong quạt", "Fan Curve"))
                     .font(.system(size: FS.caption, weight: .semibold))
                 if let t = fan.lastCurveTempC, fan.mode == .curve {
                     Text("· \(Int(t.rounded()))°C")
@@ -207,6 +208,84 @@ struct FanControlCardView: View {
         .background(RoundedRectangle(cornerRadius: Rad.sm).fill(Color.primary.opacity(0.035)))
     }
 
+    private var thermalBoostSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: fan.mode == .thermalBoost ? "flame.fill" : "thermometer.sun.fill")
+                    .font(.system(size: FS.caption, weight: .semibold))
+                    .foregroundStyle(fan.mode == .thermalBoost ? .orange : Color.accentColor)
+                Text(tr("Tự tăng quạt khi nóng", "Auto-Boost When Hot"))
+                    .font(.system(size: FS.caption, weight: .semibold))
+                if fan.mode == .thermalBoost {
+                    Text(tr("Đang chạy", "Active"))
+                        .font(.system(size: FS.caption, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { fan.thermalBoostConfig.isEnabled },
+                    set: { fan.setThermalBoostEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+            }
+
+            if fan.thermalBoostConfig.isEnabled {
+                HStack(spacing: 8) {
+                    HStack(spacing: 3) {
+                        Text(tr("Khi >", "Over"))
+                            .font(.system(size: FS.caption))
+                            .foregroundStyle(.secondary)
+                        Button("-") { fan.setThermalBoostTriggerTemp(fan.thermalBoostConfig.triggerTempC - 2) }
+                            .buttonStyle(.plain).frame(width: 16, height: 16).background(Circle().fill(Color.primary.opacity(0.07)))
+                        Text("\(Int(fan.thermalBoostConfig.triggerTempC))°C")
+                            .font(.system(size: FS.caption, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .frame(minWidth: 34)
+                        Button("+") { fan.setThermalBoostTriggerTemp(fan.thermalBoostConfig.triggerTempC + 2) }
+                            .buttonStyle(.plain).frame(width: 16, height: 16).background(Circle().fill(Color.primary.opacity(0.07)))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 3) {
+                        Text(tr("Đặt", "Set"))
+                            .font(.system(size: FS.caption))
+                            .foregroundStyle(.secondary)
+                        Button("-") { fan.setThermalBoostTargetRPM(fan.thermalBoostConfig.targetRPM - 250) }
+                            .buttonStyle(.plain).frame(width: 16, height: 16).background(Circle().fill(Color.primary.opacity(0.07)))
+                        Text("\(Self.fmt(fan.thermalBoostConfig.targetRPM))")
+                            .font(.system(size: FS.caption, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .frame(minWidth: 36)
+                        Button("+") { fan.setThermalBoostTargetRPM(fan.thermalBoostConfig.targetRPM + 250) }
+                            .buttonStyle(.plain).frame(width: 16, height: 16).background(Circle().fill(Color.primary.opacity(0.07)))
+                        Text("RPM")
+                            .font(.system(size: FS.caption))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Text(tr(
+                    "Tự hạ về Hệ thống khi nhiệt độ giảm ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C",
+                    "Automatically lowers back to System at ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C"
+                ))
+                .font(.system(size: FS.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(7)
+        .background(
+            RoundedRectangle(cornerRadius: Rad.sm)
+                .fill(fan.mode == .thermalBoost ? Color.orange.opacity(0.07) : Color.primary.opacity(0.035))
+        )
+    }
+
     private func modeButton(_ title: String, active: Bool, isSystem: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: isSystem ? action : handleModeTap(action)) {
             Text(title)
@@ -236,8 +315,9 @@ struct FanControlCardView: View {
     private var sliderRow: some View {
         VStack(spacing: 3) {
             HStack {
-                Text(fan.mode == .unknown ? tr("Chưa xác nhận trạng thái quạt", "Fan state unconfirmed") : fan.mode == .system
-                     ? tr("Tự động (hệ thống) · kéo để đặt tay", "Automatic (system) · drag to set manually")
+                Text(fan.mode == .unknown ? tr("Chưa xác nhận trạng thái quạt", "Fan state unconfirmed")
+                     : fan.mode == .system ? tr("Tự động (hệ thống) · kéo để đặt tay", "Automatic (system) · drag to set manually")
+                     : fan.mode == .thermalBoost ? tr("Tự tăng theo nhiệt độ", "Thermal auto-boost")
                      : (fan.mode == .manual ? tr("Thủ công", "Manual") : tr("Tốc độ đặt", "Target speed")))
                     .font(.system(size: FS.caption))
                     .foregroundStyle(.secondary)

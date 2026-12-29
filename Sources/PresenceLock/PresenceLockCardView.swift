@@ -331,7 +331,7 @@ public struct PresenceLockCardView: View {
         guard manager.isFeatureEnabled else { return "lock.slash" }
         if !manager.hasCameraHardware { return "video.slash" }
         if manager.isBlockedByRunningStandalone { return "exclamationmark.triangle.fill" }
-        if manager.isInhibitedByHyperMac { return "cup.and.saucer.fill" }
+        if manager.isInhibitedByHyperMac { return "rectangle.on.rectangle.angled" }
         if hasActiveFailure { return "exclamationmark.triangle.fill" }
         switch manager.snapshot.state {
         case .monitoring, .checking: return "lock.shield.fill"

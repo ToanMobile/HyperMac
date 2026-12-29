@@ -251,7 +251,7 @@ struct PresenceLockIntegrationTests {
 
         // Even after camera notification, inhibitor toggle, and popover open, monitor stays idle
         NotificationCenter.default.post(name: AVCaptureDevice.wasConnectedNotification, object: nil)
-        manager.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        manager.updateInhibitors(virtualDisplay: false)
         manager.setPopoverVisible(true)
         for _ in 0..<8 { await Task.yield() }
         #expect(manager.isBlockedByRunningStandalone == true)
@@ -331,20 +331,106 @@ struct PresenceLockIntegrationTests {
         #expect(manager.scheduleStartText == ActiveSchedule.defaultOfficeHours.start.formatted)
         #expect(manager.scheduleEndText == ActiveSchedule.defaultOfficeHours.end.formatted)
 
-        // Caffeinate inhibits locking and resumes automatically when turned off (#19)
-        manager.updateInhibitors(caffeinate: true, virtualDisplay: false)
+        // Virtual Display inhibits locking and resumes automatically when turned off;
+        // Caffeinate ("Chống sleep") MUST NOT inhibit PresenceLock!
+        let savedLang = LanguageManager.shared.currentLanguage
+        defer {
+            CaffeinateManager.shared.disable()
+            LanguageManager.shared.switchLanguage(to: savedLang)
+        }
+        LanguageManager.shared.switchLanguage(to: .vi)
+        manager.updateInhibitors(virtualDisplay: true)
         #expect(manager.isInhibitedByHyperMac == true)
+        #expect(manager.inhibitReason == "Tạm nhường cho Màn hình ảo")
         #expect(manager.snapshot.state == .pausedByUser)
 
-        manager.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        // Switching UI language while inhibited immediately updates computed inhibitReason
+        LanguageManager.shared.switchLanguage(to: .en)
+        #expect(manager.inhibitReason == "Deferred while Virtual Display is active")
+
+        manager.updateInhibitors(virtualDisplay: false)
         for _ in 0..<5 { await Task.yield() }
         #expect(manager.isInhibitedByHyperMac == false)
+        #expect(manager.inhibitReason == nil)
         #expect(manager.snapshot.state == .monitoring)
 
         // Toggling feature off notifies PermissionsManager refresh (#37)
         manager.setFeatureEnabled(false)
         #expect(permRefreshCount == 1)
         #expect(manager.snapshot.state == .idle)
+    }
+
+    @Test @MainActor func presenceLockDoesNotConflictWithCaffeinateAndHandlesVirtualDisplayRace() async {
+        let suite = "com.opensource.hypermac.tests.plcaff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            CaffeinateManager.shared.disable()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let monday10 = utc.date(from: DateComponents(calendar: utc, timeZone: utc.timeZone, year: 2026, month: 12, day: 28, hour: 10, minute: 0))!
+
+        // 1. Pre-enable Caffeinate BEFORE initializing PresenceLockManager with observeHyperMacManagers: true
+        CaffeinateManager.shared.enable()
+        #expect(CaffeinateManager.shared.isActive == true)
+
+        let slowCheck = MockSlowAbsentChecker()
+        let dryLocker = DryRunScreenLocker()
+        let scheduler = MockCapturingTimerScheduler()
+        let monitor = PresenceMonitor(
+            checkIntervalSeconds: 5,
+            activeSchedule: .defaultOfficeHours,
+            checker: slowCheck,
+            screenLocker: dryLocker,
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: scheduler,
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        let manager = PresenceLockManager(
+            monitor: monitor,
+            defaults: defaults,
+            observeHyperMacManagers: true,
+            cameraHardwareProvider: { true }
+        )
+        defer { manager.stopSync() }
+
+        manager.startIfEnabled()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(manager.isInhibitedByHyperMac == false)
+        #expect(manager.inhibitReason == nil)
+        #expect(manager.snapshot.state == .monitoring)
+
+        // 2. Live Caffeinate OFF -> ON toggles MUST NOT pause PresenceLock
+        CaffeinateManager.shared.disable()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        CaffeinateManager.shared.enable()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(CaffeinateManager.shared.isActive == true)
+        #expect(manager.isInhibitedByHyperMac == false)
+        #expect(manager.snapshot.state == .monitoring)
+
+        // 3. Virtual Display turning ON while a camera absence check is in flight cancels lock synchronously
+        scheduler.fireLatest()
+        for _ in 0..<4 { await Task.yield() }
+        manager.updateInhibitors(virtualDisplay: true)
+        #expect(manager.isInhibitedByHyperMac == true)
+        #expect(manager.snapshot.state == .pausedByUser)
+        slowCheck.resolveAbsent()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(dryLocker.lockTriggerCount == 0)
+
+        // 4. Virtual Display turning OFF while Caffeinate stays ON resumes monitoring immediately
+        manager.updateInhibitors(virtualDisplay: false)
+        for _ in 0..<6 { await Task.yield() }
+        #expect(CaffeinateManager.shared.isActive == true)
+        #expect(manager.isInhibitedByHyperMac == false)
+        #expect(manager.inhibitReason == nil)
+        #expect(manager.snapshot.state == .monitoring)
     }
 
     @Test @MainActor func presenceLockManagerCancelsQueuedTasksAndHandlesCameraLessAndInhibitedPermissionGrant() async {
@@ -383,10 +469,10 @@ struct PresenceLockIntegrationTests {
         for _ in 0..<6 { await Task.yield() }
         #expect(mgr1.snapshot.state == .monitoring)
 
-        // Rapid Keep Awake on -> off -> on before queued resume runs
-        mgr1.updateInhibitors(caffeinate: true, virtualDisplay: false)
-        mgr1.updateInhibitors(caffeinate: false, virtualDisplay: false)
-        mgr1.updateInhibitors(caffeinate: true, virtualDisplay: false)
+        // Rapid Virtual Display on -> off -> on before queued resume runs
+        mgr1.updateInhibitors(virtualDisplay: true)
+        mgr1.updateInhibitors(virtualDisplay: false)
+        mgr1.updateInhibitors(virtualDisplay: true)
         for _ in 0..<6 { await Task.yield() }
         #expect(mgr1.isInhibitedByHyperMac == true)
         #expect(mgr1.snapshot.state == .pausedByUser)
@@ -498,9 +584,9 @@ struct PresenceLockIntegrationTests {
         for _ in 0..<5 { await Task.yield() }
         #expect(slowChecker.requestCount == 1)
 
-        // Keep Awake turns on then off while permission prompt is still pending
-        mgr3.updateInhibitors(caffeinate: true, virtualDisplay: false)
-        mgr3.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        // Virtual Display turns on then off while permission prompt is still pending
+        mgr3.updateInhibitors(virtualDisplay: true)
+        mgr3.updateInhibitors(virtualDisplay: false)
         for _ in 0..<5 { await Task.yield() }
 
         // User grants permission -> monitor MUST transition into .monitoring (not stuck in .pausedByUser)
@@ -672,39 +758,56 @@ struct PresenceLockIntegrationTests {
         #expect(pm.needsCamera == false)
     }
 
-    @Test func updateManagerRejectsUpstreamURLsAndVersionJsonPointsToFork() throws {
-        // Fork URLs accepted
-        #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/releases/download/v2.0.7/HyperMac.zip") != nil)
-        #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/releases/tag/v2.0.7") != nil)
+    @Test func appVersionMatchesBuildScriptAndAuthorFilesRemoved() throws {
+        #expect(AppVersion.current == "2.0.7")
+        #expect(AppVersion.resolve(bundleIdentifier: "com.apple.dt.xctest.tool", infoDictionary: ["CFBundleShortVersionString": "27.3"]) == "2.0.7")
+        #expect(AppVersion.resolve(bundleIdentifier: "com.opensource.hypermac", infoDictionary: ["CFBundleShortVersionString": ""]) == "2.0.7")
+        #expect(AppVersion.resolve(bundleIdentifier: "com.opensource.hypermac", infoDictionary: ["CFBundleShortVersionString": "2.0.7"]) == "2.0.7")
 
-        // Upstream URLs and path-traversal URLs strictly rejected (#1, #12, #24, #40, #61)
-        #expect(UpdateManager.validatedForkURL("https://github.com/mrgoose000000-gif/HyperMac/releases/download/v2.0.8/HyperMac.zip") == nil)
-        #expect(UpdateManager.validatedForkURL("https://github.com/mrgoose000000-gif/HyperMac/releases/tag/v2.0.8") == nil)
-        #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/../../mrgoose000000-gif/HyperMac/releases/download/v2.0.8/HyperMac.zip") == nil)
-
-        // A manifest containing an upstream download_url or html_url MUST be rejected completely (#40)
-        let upstreamManifest = VersionManifest(
-            version: "2.0.8",
-            name: "Upstream",
-            notes: nil,
-            downloadUrl: "https://github.com/mrgoose000000-gif/HyperMac/releases/download/v2.0.8/HyperMac.zip",
-            htmlUrl: "https://github.com/mrgoose000000-gif/HyperMac/releases/tag/v2.0.8"
-        )
-        #expect(UpdateManager.validatedManifestURLs(from: upstreamManifest) == nil)
-
-        // Real version.json in repo root must decode cleanly and pass fork URL validation
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let manifestData = try Data(contentsOf: repoRoot.appendingPathComponent("version.json"))
-        let decoded = try JSONDecoder().decode(VersionManifest.self, from: manifestData)
-        #expect(decoded.version == UpdateManager.currentVersion)
-        #expect(UpdateManager.validatedManifestURLs(from: decoded) != nil)
+        let buildScript = try String(contentsOf: repoRoot.appendingPathComponent("build.sh"), encoding: .utf8)
+        #expect(buildScript.contains("<string>\(AppVersion.current)</string>"))
+
+        let fm = FileManager.default
+        for removed in [
+            "Sources/SupportModalView.swift",
+            "Sources/UpdateManager.swift",
+            "Sources/LicenseManager.swift",
+            "Resources/donate_qr.jpg",
+            "Resources/zalo_group_qr.jpg",
+            "Resources/cover.jpg",
+            "version.json",
+        ] {
+            #expect(!fm.fileExists(atPath: repoRoot.appendingPathComponent(removed).path))
+        }
     }
 }
 
 // MARK: - Local Test Doubles
+
+private final class MockSlowAbsentChecker: PresenceChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<PresenceCheckOutcome, Never>?
+    func currentPermissionStatus() -> CameraPermissionStatus { .authorized }
+    func requestPermission() async -> Bool { true }
+    func checkPresence() async -> PresenceCheckOutcome {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            continuation = cont
+            lock.unlock()
+        }
+    }
+    func resolveAbsent() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: .absent)
+    }
+}
 
 private struct MockAuthorizedChecker: PresenceChecking {
     func currentPermissionStatus() -> CameraPermissionStatus { .authorized }
