@@ -15,6 +15,7 @@ public class LaunchAtLoginManager: ObservableObject {
     private let checkStatusFn: @Sendable (String) -> Bool
     private let appPathProvider: @Sendable () -> String
     private var operationGeneration: UInt64 = 0
+    internal var currentGeneration: UInt64 { operationGeneration }
 
     private convenience init() {
         self.init(
@@ -69,14 +70,16 @@ public class LaunchAtLoginManager: ObservableObject {
             let actualStatus = checkStatusFn(appPath)
             DispatchQueue.main.async {
                 guard let self else {
-                    completion?(actualStatus)
+                    completion?(false)
                     return
                 }
-                if self.operationGeneration == gen {
+                let isLatest = (self.operationGeneration == gen)
+                if isLatest {
                     self.isEnabled = actualStatus
                     self.defaults.set(actualStatus, forKey: "launch_at_login_enabled")
                 }
-                completion?(actualStatus)
+                // Only report success when this operation was NOT superseded by a newer toggle.
+                completion?(isLatest && actualStatus)
             }
         }
     }

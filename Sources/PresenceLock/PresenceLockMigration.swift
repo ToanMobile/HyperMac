@@ -55,6 +55,7 @@ public enum PresenceLockMigration {
     public static let legacyDefaultBundlePath = "/Applications/PresenceLock.app"
     public static let migratedFlagKey = "hypermac_presence_migrated_v1"
     public static let loginMigratedFlagKey = "hypermac_presence_login_migrated_v1"
+    public static let pendingStandalonePathsKey = "hypermac_presence_pending_standalone_paths_v1"
 
     private static let intervalKey = "PresenceLock.checkIntervalSeconds"
     private static let scheduleKeys: [String] = [
@@ -121,6 +122,35 @@ public enum PresenceLockMigration {
         return result
     }
 
+    /// Copies only the standalone interval & schedule settings (fast, zero AppleScript) so
+    /// `PresenceLockManager` can immediately start camera monitoring before awaiting System Events.
+    @discardableResult
+    public static func migrateSettingsIfNeeded(
+        from legacyDefaults: UserDefaults? = UserDefaults(suiteName: legacyBundleIdentifier),
+        to targetDefaults: UserDefaults = .standard
+    ) -> Bool {
+        guard !targetDefaults.bool(forKey: migratedFlagKey) else { return false }
+        var migratedAny = false
+        if let legacyDefaults {
+            if targetDefaults.object(forKey: intervalKey) == nil,
+               let val = legacyDefaults.object(forKey: intervalKey) {
+                targetDefaults.set(val, forKey: intervalKey)
+                migratedAny = true
+            }
+            let targetHasSchedule = scheduleKeys.contains { targetDefaults.object(forKey: $0) != nil }
+            if !targetHasSchedule {
+                for key in scheduleKeys {
+                    if let val = legacyDefaults.object(forKey: key) {
+                        targetDefaults.set(val, forKey: key)
+                        migratedAny = true
+                    }
+                }
+            }
+        }
+        targetDefaults.set(true, forKey: migratedFlagKey)
+        return migratedAny
+    }
+
     @discardableResult
     public static func migrateIfNeeded(
         from legacyDefaults: UserDefaults? = UserDefaults(suiteName: legacyBundleIdentifier),
@@ -130,53 +160,36 @@ public enum PresenceLockMigration {
         isLegacyLoginItemActive: ((String) -> Bool?)? = nil,
         verifyBundle: (String) -> Bool = isVerifiedStandalonePresenceLockBundle
     ) -> PresenceLockMigrationResult {
-        var migratedAny = false
-        if !targetDefaults.bool(forKey: migratedFlagKey) {
-            if let legacyDefaults {
-                if targetDefaults.object(forKey: intervalKey) == nil,
-                   let val = legacyDefaults.object(forKey: intervalKey) {
-                    targetDefaults.set(val, forKey: intervalKey)
-                    migratedAny = true
-                }
-                let targetHasSchedule = scheduleKeys.contains { targetDefaults.object(forKey: $0) != nil }
-                if !targetHasSchedule {
-                    for key in scheduleKeys {
-                        if let val = legacyDefaults.object(forKey: key) {
-                            targetDefaults.set(val, forKey: key)
-                            migratedAny = true
-                        }
-                    }
-                }
-            }
-            targetDefaults.set(true, forKey: migratedFlagKey)
-        }
+        let migratedAny = migrateSettingsIfNeeded(from: legacyDefaults, to: targetDefaults)
 
         let legacyRegisteredPath = legacyDefaults?.string(forKey: legacyAutoRegisteredPathKey) ?? ""
         let savedPathVerified = !legacyRegisteredPath.isEmpty && verifyBundle(legacyRegisteredPath)
+        let persistedExtras = targetDefaults.stringArray(forKey: pendingStandalonePathsKey) ?? []
+        let combinedExtras = extraBundlePaths + persistedExtras
         let verifiedCandidates = verifiedLegacyBundlePaths(
             from: legacyDefaults,
-            extraPaths: extraBundlePaths,
+            extraPaths: combinedExtras,
             verifyBundle: verifyBundle
         )
         let verifiedBundlePath = verifiedCandidates.first ?? ""
         let hasVerifiedBundle = !verifiedBundlePath.isEmpty
 
-        if targetDefaults.bool(forKey: loginMigratedFlagKey) {
+        // If no newly observed/pending standalone bundle is queued and login migration already completed,
+        // skip repeated migration work.
+        if targetDefaults.bool(forKey: loginMigratedFlagKey) && combinedExtras.isEmpty {
             return PresenceLockMigrationResult(
                 didMigrateSettings: migratedAny,
                 shouldEnableLaunchAtLogin: false,
                 hasConfirmedSystemEventsLoginItem: false,
                 shouldRetireLegacyArtifacts: false,
                 needsLaunchAtLoginConfirmation: false,
-                legacyBundlePath: verifiedBundlePath,
-                allLegacyBundlePaths: verifiedCandidates,
+                legacyBundlePath: "",
+                allLegacyBundlePaths: [],
                 confirmedLoginItemPaths: [],
                 loginStatusIndeterminate: false
             )
         }
 
-        // Never query or unregister a System Events login item unless a verified com.local.PresenceLock
-        // bundle actually exists at that path.
         guard hasVerifiedBundle else {
             targetDefaults.set(true, forKey: loginMigratedFlagKey)
             return PresenceLockMigrationResult(
@@ -194,12 +207,17 @@ public enum PresenceLockMigration {
 
         let legacyUserDisabled = legacyDefaults?.bool(forKey: legacyUserDisabledLoginKey) ?? false
         var activeLoginPaths: [String] = []
+        var resolvedRetirablePaths: [String] = []
         var anyIndeterminate = false
         for candidate in verifiedCandidates {
             let status = isLegacyLoginItemActive?(candidate)
             if status == true {
                 activeLoginPaths.append(candidate)
-            } else if status == nil {
+                resolvedRetirablePaths.append(candidate)
+            } else if status == false {
+                resolvedRetirablePaths.append(candidate)
+            } else {
+                // Indeterminate candidate is NEVER added to resolvedRetirablePaths!
                 anyIndeterminate = true
             }
         }
@@ -212,7 +230,7 @@ public enum PresenceLockMigration {
                 shouldRetireLegacyArtifacts: true,
                 needsLaunchAtLoginConfirmation: false,
                 legacyBundlePath: activeLoginPaths[0],
-                allLegacyBundlePaths: verifiedCandidates,
+                allLegacyBundlePaths: resolvedRetirablePaths,
                 confirmedLoginItemPaths: activeLoginPaths,
                 loginStatusIndeterminate: anyIndeterminate
             )
@@ -228,7 +246,7 @@ public enum PresenceLockMigration {
                     shouldRetireLegacyArtifacts: false,
                     needsLaunchAtLoginConfirmation: true,
                     legacyBundlePath: verifiedBundlePath,
-                    allLegacyBundlePaths: verifiedCandidates,
+                    allLegacyBundlePaths: resolvedRetirablePaths,
                     confirmedLoginItemPaths: [],
                     loginStatusIndeterminate: false
                 )
@@ -240,7 +258,7 @@ public enum PresenceLockMigration {
                 shouldRetireLegacyArtifacts: true,
                 needsLaunchAtLoginConfirmation: false,
                 legacyBundlePath: verifiedBundlePath,
-                allLegacyBundlePaths: verifiedCandidates,
+                allLegacyBundlePaths: resolvedRetirablePaths,
                 confirmedLoginItemPaths: [],
                 loginStatusIndeterminate: false
             )
@@ -253,7 +271,7 @@ public enum PresenceLockMigration {
             shouldRetireLegacyArtifacts: false,
             needsLaunchAtLoginConfirmation: false,
             legacyBundlePath: verifiedBundlePath,
-            allLegacyBundlePaths: verifiedCandidates,
+            allLegacyBundlePaths: resolvedRetirablePaths,
             confirmedLoginItemPaths: [],
             loginStatusIndeterminate: true
         )

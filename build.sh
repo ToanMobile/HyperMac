@@ -253,43 +253,109 @@ if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     fi
 fi
 
-# Stage copy BEFORE shutting down running apps so an unwritable /Applications or low disk space
-# fails cleanly without stopping the user's running HyperMac or PresenceLock.
-STAGE="/Applications/HyperMac.app.new.$$"
-BACKUP="/Applications/HyperMac.app.bak.$$"
-rm -rf "${STAGE}" "${BACKUP}"
-cp -R "${APP_DIR}" "${STAGE}"
+list_running_bundle_paths() {
+    local bundle_id="$1"
+    TARGET_BUNDLE_ID="$bundle_id" swift -e '
+import AppKit
+guard let id = ProcessInfo.processInfo.environment["TARGET_BUNDLE_ID"] else { exit(0) }
+for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) where !app.isTerminated {
+    if let path = app.bundleURL?.path, !path.isEmpty { print(path) }
+}
+' 2>/dev/null || true
+}
 
-# Verify legacy DisplayControl.app before quitting/retiring (never delete by filename alone).
+PRESENCELOCK_RUNNING_PATHS=()
+while IFS= read -r p; do [ -n "$p" ] && PRESENCELOCK_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "com.local.PresenceLock")
+HYPERMAC_RUNNING_PATHS=()
+while IFS= read -r p; do [ -n "$p" ] && HYPERMAC_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "com.opensource.hypermac")
+DC_RUNNING_PATHS=()
+DC_ID=""
 REMOVE_LEGACY_DISPLAYCONTROL=false
 if [ -d /Applications/DisplayControl.app ]; then
     DC_ID="$(read_bundle_id /Applications/DisplayControl.app)"
-    if [ "$DC_ID" = "com.opensource.hypermac" ] || [ "$DC_ID" = "com.local.DisplayControl" ]; then
-        graceful_quit_app "$DC_ID"
+    if [ "$DC_ID" = "com.local.DisplayControl" ]; then
+        while IFS= read -r p; do [ -n "$p" ] && DC_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "$DC_ID")
+        REMOVE_LEGACY_DISPLAYCONTROL=true
+    elif [ "$DC_ID" = "com.opensource.hypermac" ]; then
         REMOVE_LEGACY_DISPLAYCONTROL=true
     fi
 fi
 
-graceful_quit_app "com.opensource.hypermac"
-graceful_quit_app "com.local.PresenceLock"
+STAGE="/Applications/HyperMac.app.new.$$"
+BACKUP="/Applications/HyperMac.app.bak.$$"
+INSTALL_COMPLETE=false
+SWAP_DONE=false
+HYPERMAC_STOPPED=false
+PRESENCELOCK_STOPPED=false
+DC_STOPPED=false
+
+cleanup_on_install_failure() {
+    if [ "$INSTALL_COMPLETE" = "true" ]; then
+        return 0
+    fi
+    rm -rf "${STAGE}" 2>/dev/null || true
+    if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
+        if [ "$SWAP_DONE" = "true" ] || [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
+            rm -rf /Applications/HyperMac.app 2>/dev/null || true
+        fi
+        mv "${BACKUP}" /Applications/HyperMac.app 2>/dev/null || true
+    fi
+    if [ "$HYPERMAC_STOPPED" = "true" ]; then
+        for p in "${HYPERMAC_RUNNING_PATHS[@]}"; do
+            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
+        done
+    fi
+    if [ "$PRESENCELOCK_STOPPED" = "true" ]; then
+        for p in "${PRESENCELOCK_RUNNING_PATHS[@]}"; do
+            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
+        done
+    fi
+    if [ "$DC_STOPPED" = "true" ]; then
+        for p in "${DC_RUNNING_PATHS[@]}"; do
+            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
+        done
+    fi
+}
+trap cleanup_on_install_failure EXIT
+
+# Persist any custom-path standalone PresenceLock paths for HyperMac's post-install migration.
+if [ "${#PRESENCELOCK_RUNNING_PATHS[@]}" -gt 0 ]; then
+    defaults write com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 -array "${PRESENCELOCK_RUNNING_PATHS[@]}" 2>/dev/null || true
+fi
+
+# Stage copy BEFORE shutting down running apps so an unwritable /Applications or low disk space
+# fails cleanly without stopping the user's running HyperMac or PresenceLock.
+rm -rf "${STAGE}" "${BACKUP}"
+cp -R "${APP_DIR}" "${STAGE}"
+
+# Quit PresenceLock first, then legacy DisplayControl (only if distinct bundle ID), then HyperMac last.
+if [ "${#PRESENCELOCK_RUNNING_PATHS[@]}" -gt 0 ]; then
+    graceful_quit_app "com.local.PresenceLock"
+    PRESENCELOCK_STOPPED=true
+fi
+if [ "$DC_ID" = "com.local.DisplayControl" ] && [ "${#DC_RUNNING_PATHS[@]}" -gt 0 ]; then
+    graceful_quit_app "$DC_ID"
+    DC_STOPPED=true
+fi
+if [ "${#HYPERMAC_RUNNING_PATHS[@]}" -gt 0 ]; then
+    graceful_quit_app "com.opensource.hypermac"
+    HYPERMAC_STOPPED=true
+fi
+
 if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     mv /Applications/HyperMac.app "${BACKUP}"
 fi
-if ! mv "${STAGE}" /Applications/HyperMac.app; then
-    if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
-        mv "${BACKUP}" /Applications/HyperMac.app
-        open /Applications/HyperMac.app >/dev/null 2>&1 || true
-    fi
-    rm -rf "${STAGE}" 2>/dev/null || true
-    exit 1
-fi
-if [ "$REMOVE_LEGACY_DISPLAYCONTROL" = "true" ]; then
-    rm -rf /Applications/DisplayControl.app 2>/dev/null || true
-fi
+mv "${STAGE}" /Applications/HyperMac.app
+SWAP_DONE=true
 
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."
 open /Applications/HyperMac.app
+INSTALL_COMPLETE=true
+
+if [ "$REMOVE_LEGACY_DISPLAYCONTROL" = "true" ]; then
+    rm -rf /Applications/DisplayControl.app 2>/dev/null || true
+fi
 if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
     rm -rf "${BACKUP}" || true
 fi

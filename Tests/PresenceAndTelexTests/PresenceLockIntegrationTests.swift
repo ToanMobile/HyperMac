@@ -133,6 +133,38 @@ struct PresenceLockIntegrationTests {
         #expect(res2C.confirmedLoginItemPaths == ["/Applications/PresenceLock.app"])
         #expect(res2C.allLegacyBundlePaths.count == 2)
 
+        // Mixed true + nil across two copies MUST NOT include the indeterminate copy in allLegacyBundlePaths (#196, #201)
+        let targetSuiteMix = "com.opensource.hypermac.tests.targetMix.\(UUID().uuidString)"
+        let targetMix = UserDefaults(suiteName: targetSuiteMix)!
+        defer { targetMix.removePersistentDomain(forName: targetSuiteMix) }
+        let resMix = PresenceLockMigration.migrateIfNeeded(
+            from: legacy2C,
+            to: targetMix,
+            isHyperMacLaunchAtLoginEnabled: true,
+            isLegacyLoginItemActive: { $0 == "/Applications/PresenceLock.app" ? true : nil },
+            verifyBundle: { $0 == "/Users/test/Applications/PresenceLock.app" || $0 == "/Applications/PresenceLock.app" }
+        )
+        #expect(resMix.shouldEnableLaunchAtLogin == true)
+        #expect(resMix.loginStatusIndeterminate == true)
+        #expect(resMix.allLegacyBundlePaths == ["/Applications/PresenceLock.app"])
+
+        // Persisted custom-path bundle survives even after earlier loginMigratedFlagKey == true (#195, #200)
+        let targetSuitePersist = "com.opensource.hypermac.tests.targetPersist.\(UUID().uuidString)"
+        let targetPersist = UserDefaults(suiteName: targetSuitePersist)!
+        defer { targetPersist.removePersistentDomain(forName: targetSuitePersist) }
+        PresenceLockMigration.markLoginMigrationCompleted(in: targetPersist)
+        targetPersist.set(["/Users/test/Desktop/PresenceLock.app"], forKey: PresenceLockMigration.pendingStandalonePathsKey)
+        let resPersist = PresenceLockMigration.migrateIfNeeded(
+            from: nil,
+            to: targetPersist,
+            isHyperMacLaunchAtLoginEnabled: false,
+            isLegacyLoginItemActive: { $0 == "/Users/test/Desktop/PresenceLock.app" ? true : false },
+            verifyBundle: { $0 == "/Users/test/Desktop/PresenceLock.app" }
+        )
+        #expect(resPersist.shouldEnableLaunchAtLogin == true)
+        #expect(resPersist.confirmedLoginItemPaths == ["/Users/test/Desktop/PresenceLock.app"])
+        #expect(resPersist.allLegacyBundlePaths == ["/Users/test/Desktop/PresenceLock.app"])
+
         // Stale saved path pointing to an unverified bundle MUST NEVER query or unregister System Events (#122)
         let legacySuiteUnverified = "com.opensource.hypermac.tests.legacyU.\(UUID().uuidString)"
         let targetSuiteUnverified = "com.opensource.hypermac.tests.targetU.\(UUID().uuidString)"
@@ -291,6 +323,13 @@ struct PresenceLockIntegrationTests {
         #expect(intervalStore.loadCheckIntervalSeconds() == 12)
         #expect(scheduleStore.loadActiveSchedule()?.start == TimeOfDay(hour: 8, minute: 30))
         #expect(scheduleStore.loadActiveSchedule()?.end == TimeOfDay(hour: 18, minute: 15))
+
+        // applyDefaultOfficeHours resets unsubmitted pending text even when stored schedule is already default (#209)
+        manager.applyDefaultOfficeHours()
+        manager.scheduleStartText = "07:45"
+        manager.applyDefaultOfficeHours()
+        #expect(manager.scheduleStartText == ActiveSchedule.defaultOfficeHours.start.formatted)
+        #expect(manager.scheduleEndText == ActiveSchedule.defaultOfficeHours.end.formatted)
 
         // Caffeinate inhibits locking and resumes automatically when turned off (#19)
         manager.updateInhibitors(caffeinate: true, virtualDisplay: false)
@@ -577,6 +616,19 @@ struct PresenceLockIntegrationTests {
         #expect(completionResult == true)
         #expect(mgr.isEnabled == true)
         #expect(defaults.bool(forKey: "launch_at_login_enabled") == true)
+
+        // Superseded setEnabled(true) immediately followed by setEnabled(false) MUST report false to the first completion (#202)
+        var supersededResult: Bool? = nil
+        var finalResult: Bool? = nil
+        mgr.setEnabled(true) { actual in supersededResult = actual }
+        mgr.setEnabled(false) { actual in finalResult = actual }
+        for _ in 0..<40 {
+            if supersededResult != nil && finalResult != nil { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(supersededResult == false)
+        #expect(finalResult == false)
+        #expect(mgr.isEnabled == false)
     }
 
     @Test @MainActor func permissionsManagerNeedsCameraPublishesAndHandlesCameraLessMacs() {

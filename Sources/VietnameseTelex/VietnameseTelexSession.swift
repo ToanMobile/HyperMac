@@ -172,6 +172,13 @@ public enum VietnameseTelexRules {
         ClientPolicy.forcePassthroughBundleIDs.map { $0.lowercased() }
     )
 
+    /// Returns true when `url` belongs to a browser-hosted Remote Desktop session
+    /// (e.g. Chrome Remote Desktop) as classified by `TelexCore.ClientPolicy`.
+    public static func isRemoteDesktopURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return ClientPolicy.isRemoteDesktopURL(url)
+    }
+
     /// Returns true for Remote Desktop / VM / screen-sharing apps (vendored `TelexCore.ClientPolicy`)
     /// OR browser tabs hosting Chrome Remote Desktop (`ClientPolicy.isRemoteDesktopURL`)
     /// that forward raw scancodes rather than Unicode text payloads.
@@ -251,6 +258,7 @@ public struct VietnameseTelexSession: Sendable {
     public private(set) var config: VietnameseTelexConfig
     private var trailingInsertedBoundaryCount: Int = 0
     private var lastReopenableBoundaryWasInserted: Bool = false
+    private var lastCommittedWord: String = ""
     private var lastInsertedBoundary: String = ""
     private var pendingRestoreUndo: (restored: String, vietnamese: String, boundary: String)? = nil
 
@@ -299,6 +307,7 @@ public struct VietnameseTelexSession: Sendable {
         engine.resetContext()
         trailingInsertedBoundaryCount = 0
         lastReopenableBoundaryWasInserted = false
+        lastCommittedWord = ""
         lastInsertedBoundary = ""
         pendingRestoreUndo = nil
     }
@@ -307,6 +316,7 @@ public struct VietnameseTelexSession: Sendable {
         engine.forgetLastCommit()
         trailingInsertedBoundaryCount = 0
         lastReopenableBoundaryWasInserted = false
+        lastCommittedWord = ""
         lastInsertedBoundary = ""
         pendingRestoreUndo = nil
     }
@@ -320,13 +330,14 @@ public struct VietnameseTelexSession: Sendable {
     }
 
     /// Expected text suffix immediately before the caret on an immediate Backspace restore-undo or
-    /// 1-step boundary reopen; used by the tap bridge to verify the field did not reject the boundary.
+    /// 1-step boundary reopen; used by the tap bridge to verify the field did not reject the boundary
+    /// or the preceding committed word.
     public var pendingBackspaceExpectedSuffix: String? {
         if let undo = pendingRestoreUndo, trailingInsertedBoundaryCount == 1 {
             return undo.restored + undo.boundary
         }
         if lastReopenableBoundaryWasInserted && trailingInsertedBoundaryCount == 1 && !lastInsertedBoundary.isEmpty {
-            return lastInsertedBoundary
+            return lastCommittedWord + lastInsertedBoundary
         }
         return nil
     }
@@ -463,23 +474,28 @@ public struct VietnameseTelexSession: Sendable {
         // Space (keyCode 49) — inserts text in the same field, eligible for 1-step reopen / restore-undo.
         if keyCode == Self.keyCodeSpace {
             let hadWord = !engine.isEmpty
+            let composedBeforeCommit = hadWord ? engine.composed : ""
             let action = engine.commitBoundary(autoRestore: config.smartEnglishRestore, boundary: " ")
             engine.noteBoundaryCharacter(" ")
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                if case .replace(_, let insert, _) = mapBoundaryAction(action) {
+                    lastCommittedWord = insert
+                } else {
+                    lastCommittedWord = composedBeforeCommit
+                }
                 lastInsertedBoundary = " "
                 if let undo = engine.takeRestoreUndo() {
                     pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: " ")
                 } else {
                     pendingRestoreUndo = nil
                 }
-            } else if lastReopenableBoundaryWasInserted {
-                trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
-                lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
-                lastInsertedBoundary = ""
-                pendingRestoreUndo = nil
             } else {
+                // Second consecutive boundary clears 1-step reopen/undo so AX suffix verification is never bypassed.
+                trailingInsertedBoundaryCount = 0
+                lastReopenableBoundaryWasInserted = false
+                lastCommittedWord = ""
                 lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             }
@@ -513,23 +529,27 @@ public struct VietnameseTelexSession: Sendable {
         // Printable ASCII punctuation / digit (outside VNI mid-word): commits word boundary.
         if ascii > 32 && ascii < 127 {
             let hadWord = !engine.isEmpty
+            let composedBeforeCommit = hadWord ? engine.composed : ""
             let action = engine.commitBoundary(autoRestore: config.smartEnglishRestore, boundary: ch)
             engine.noteBoundaryCharacter(ch)
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                if case .replace(_, let insert, _) = mapBoundaryAction(action) {
+                    lastCommittedWord = insert
+                } else {
+                    lastCommittedWord = composedBeforeCommit
+                }
                 lastInsertedBoundary = String(ch)
                 if let undo = engine.takeRestoreUndo() {
                     pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: String(ch))
                 } else {
                     pendingRestoreUndo = nil
                 }
-            } else if lastReopenableBoundaryWasInserted {
-                trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
-                lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
-                lastInsertedBoundary = ""
-                pendingRestoreUndo = nil
             } else {
+                trailingInsertedBoundaryCount = 0
+                lastReopenableBoundaryWasInserted = false
+                lastCommittedWord = ""
                 lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             }

@@ -336,6 +336,16 @@ struct VietnameseTelexTests {
             _ = bridge.processKeyEvent(keyCode: kc, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: 303)
         }
         #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 303) == .passThrough)
+
+        // 7. Full field ending in "changed " rejects reopening absent word "hoa " (#198, #205)
+        bridge.clearContext()
+        bridge.textBeforeCaretProviderOverride = { _ in "changed " }
+        for ch in "hoa " {
+            let kc: Int64 = (ch == " ") ? 49 : 0
+            _ = bridge.processKeyEvent(keyCode: kc, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: 304)
+        }
+        #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 304) == .passThrough)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, focusedElementToken: 304) == .passThrough)
         bridge.textBeforeCaretProviderOverride = nil
     }
 
@@ -549,7 +559,7 @@ struct VietnameseTelexTests {
         let appNode = FakeNode(role: "AXApplication")
         let webArea = FakeNode(role: "AXWebArea", url: crdURL, parent: appNode)
         var cursor = webArea
-        for _ in 0..<15 {
+        for _ in 0..<48 {
             cursor = FakeNode(role: "AXGroup", parent: cursor)
         }
         let linkNode = FakeNode(role: "AXLink", url: decoyLinkURL, parent: cursor)
@@ -572,6 +582,20 @@ struct VietnameseTelexTests {
         )
         #expect(failedRes.url == nil)
         #expect(failedRes.traversalComplete == false)
+
+        // Normal browser / Excel / Rider composition MUST survive transient nil focus mid-word (#191, #194)
+        let bridge = VietnameseTelexTapBridge()
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false, frontmostBundleID: "com.microsoft.Excel")
+        _ = bridge.processKeyEvent(keyCode: 17, characters: "t", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        _ = bridge.processKeyEvent(keyCode: 34, characters: "i", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        _ = bridge.processKeyEvent(keyCode: 14, characters: "e", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        // Transient nil focusedElementToken mid-word
+        let secondE = bridge.processKeyEvent(keyCode: 14, characters: "e", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: nil)
+        #expect(secondE == .replace(backspaces: 1, insert: "ê", repostOriginalKey: false))
+        _ = bridge.processKeyEvent(keyCode: 45, characters: "n", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        _ = bridge.processKeyEvent(keyCode: 5, characters: "g", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        let toneS = bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, bundleID: "com.microsoft.Excel", focusedElementToken: 10)
+        #expect(toneS == .replace(backspaces: 3, insert: "ếng", repostOriginalKey: false))
     }
 
     @Test @MainActor func disabledAndShortcutKeysSkipTargetResolutionAndSiblingFieldsHaveDistinctIdentities() {
@@ -643,6 +667,10 @@ struct VietnameseTelexTests {
         _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false)
         _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false)
         _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
+        #expect(bridge.hasActiveCompositionOrArmedTap == true)
+
+        // refreshStatus() without Secure Input MUST keep active composition alive (#190, #204)
+        mgr.refreshStatus()
         #expect(bridge.hasActiveCompositionOrArmedTap == true)
 
         // Enter Secure Input while popover remains closed

@@ -22,9 +22,42 @@ public final class PresenceLockManager: ObservableObject {
     @Published public private(set) var isInhibitedByHyperMac: Bool = false
     @Published public private(set) var inhibitReason: String?
     @Published public private(set) var isMigratingLegacy: Bool = false
-    @Published public private(set) var isBlockedByRunningStandalone: Bool = false
+    private final class RetirementGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isStarted: Bool = false
+        private var isBlocked: Bool = false
+        private var generation: UInt64 = 0
+
+        func update(isStarted: Bool, isBlocked: Bool, generation: UInt64) {
+            lock.lock()
+            self.isStarted = isStarted
+            self.isBlocked = isBlocked
+            self.generation = generation
+            lock.unlock()
+        }
+
+        func markBlocked() {
+            lock.lock()
+            self.isBlocked = true
+            self.generation &+= 1
+            lock.unlock()
+        }
+
+        func canRetire(expectedGeneration: UInt64) -> Bool {
+            lock.lock()
+            let ok = isStarted && !isBlocked && generation == expectedGeneration
+            lock.unlock()
+            return ok
+        }
+    }
+
+    @Published public private(set) var isBlockedByRunningStandalone: Bool = false {
+        didSet { syncRetirementGuard() }
+    }
     @Published public private(set) var needsLaunchAtLoginConfirmation: Bool = false
     @Published public var isExpanded: Bool = false
+
+    private let retirementGuard = RetirementGuard()
 
     private let monitor: PresenceMonitor
     private let defaults: UserDefaults
@@ -36,14 +69,27 @@ public final class PresenceLockManager: ObservableObject {
     private let intervalStoreForReload: CheckIntervalStoring?
     private let scheduleStoreForReload: ActiveScheduleStoring?
     private var pendingConfirmationLegacyBundlePaths: [String] = []
+    private var observedStandaloneBundlePaths: Set<String> = []
     private var cancellables: Set<AnyCancellable> = []
     private var deviceObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pendingMonitorTask: Task<Void, Never>?
     private var migrationTask: Task<Void, Never>?
-    private var migrationGeneration: UInt64 = 0
+    private var migrationGeneration: UInt64 = 0 {
+        didSet { syncRetirementGuard() }
+    }
     private var transitionGeneration: UInt64 = 0
-    private var isStarted = false
+    private var isStarted = false {
+        didSet { syncRetirementGuard() }
+    }
+
+    private func syncRetirementGuard() {
+        retirementGuard.update(
+            isStarted: isStarted,
+            isBlocked: isBlockedByRunningStandalone,
+            generation: migrationGeneration
+        )
+    }
     private var userManuallyPaused = false
     private var isCaffeinateActive = false
     private var isVirtualDisplayActive = false
@@ -286,7 +332,12 @@ public final class PresenceLockManager: ObservableObject {
                       app.bundleIdentifier == PresenceLockMigration.legacyBundleIdentifier else {
                     return
                 }
+                self?.retirementGuard.markBlocked()
+                let path = app.bundleURL?.path
                 Task { @MainActor [weak self] in
+                    if let path, !path.isEmpty {
+                        self?.recordObservedStandalonePath(path)
+                    }
                     self?.handleLateStandaloneLaunch()
                 }
             }
@@ -301,11 +352,32 @@ public final class PresenceLockManager: ObservableObject {
                       app.bundleIdentifier == PresenceLockMigration.legacyBundleIdentifier else {
                     return
                 }
+                let path = app.bundleURL?.path
                 Task { @MainActor [weak self] in
+                    if let path, !path.isEmpty {
+                        self?.recordObservedStandalonePath(path)
+                    }
                     self?.handleStandaloneTerminatedNotification()
                 }
             }
         )
+    }
+
+    private func recordObservedStandalonePath(_ path: String) {
+        guard !path.isEmpty else { return }
+        observedStandaloneBundlePaths.insert(path)
+        var saved = Set(defaults.stringArray(forKey: PresenceLockMigration.pendingStandalonePathsKey) ?? [])
+        if saved.insert(path).inserted {
+            defaults.set(Array(saved), forKey: PresenceLockMigration.pendingStandalonePathsKey)
+        }
+    }
+
+    private func clearRetiredStandalonePath(_ path: String) {
+        observedStandaloneBundlePaths.remove(path)
+        var saved = Set(defaults.stringArray(forKey: PresenceLockMigration.pendingStandalonePathsKey) ?? [])
+        if saved.remove(path) != nil {
+            defaults.set(Array(saved), forKey: PresenceLockMigration.pendingStandalonePathsKey)
+        }
     }
 
     /// Routes late launches of standalone `com.local.PresenceLock` through the exact same
@@ -342,27 +414,38 @@ public final class PresenceLockManager: ObservableObject {
     ///   and aborts without migrating flags, starting monitoring, or trashing any bundle.
     /// - Only retires a confirmed System Events login item BEFORE trashing the verified bundle.
     private func startLegacyMigrationThenMonitor(forceCheck: Bool = false) {
+        let runningApps = NSRunningApplication
+            .runningApplications(withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier)
+        for path in runningApps.compactMap({ $0.bundleURL?.path }) {
+            recordObservedStandalonePath(path)
+        }
+        let persistedPaths = defaults.stringArray(forKey: PresenceLockMigration.pendingStandalonePathsKey) ?? []
+        for path in persistedPaths { observedStandaloneBundlePaths.insert(path) }
+
         let runningStandalone = hasRunningStandaloneProvider()
-        let hasTrace = runningStandalone || PresenceLockMigration.hasAnyLegacyTrace()
+        let hasTrace = runningStandalone
+            || !observedStandaloneBundlePaths.isEmpty
+            || PresenceLockMigration.hasAnyLegacyTrace()
         let needsWork = forceCheck
             || runningStandalone
+            || !observedStandaloneBundlePaths.isEmpty
             || (hasTrace && (!defaults.bool(forKey: PresenceLockMigration.migratedFlagKey)
                 || !defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey)))
 
         guard needsWork else {
-            // Fast path: no legacy trace at all; mark flags without invoking System Events.
             if !defaults.bool(forKey: PresenceLockMigration.migratedFlagKey) {
                 defaults.set(true, forKey: PresenceLockMigration.migratedFlagKey)
             }
             if !defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) {
                 defaults.set(true, forKey: PresenceLockMigration.loginMigratedFlagKey)
             }
+            isMigratingLegacy = false
             isBlockedByRunningStandalone = false
             reconcileMonitorState()
             return
         }
 
-        // Synchronously block PresenceMonitor BEFORE awaiting termination or reading legacy defaults.
+        // Synchronously block PresenceMonitor ONLY until standalone termination + settings copy finish.
         migrationGeneration &+= 1
         let migGen = migrationGeneration
         needsLaunchAtLoginConfirmation = false
@@ -370,9 +453,7 @@ public final class PresenceLockManager: ObservableObject {
         isBlockedByRunningStandalone = runningStandalone
         reconcileMonitorState()
 
-        let runningExtraPaths = NSRunningApplication
-            .runningApplications(withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier)
-            .compactMap { $0.bundleURL?.path }
+        let extraPaths = Array(observedStandaloneBundlePaths)
 
         migrationTask?.cancel()
         migrationTask = Task { @MainActor [weak self] in
@@ -382,7 +463,6 @@ public final class PresenceLockManager: ObservableObject {
             let terminated = await self.standaloneTerminationProvider()
             guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
             guard terminated && !self.hasRunningStandaloneProvider() else {
-                // Fail closed: standalone is still running; do NOT migrate, start monitor, or trash bundle.
                 self.isMigratingLegacy = false
                 self.isBlockedByRunningStandalone = true
                 self.reconcileMonitorState()
@@ -390,14 +470,23 @@ public final class PresenceLockManager: ObservableObject {
             }
             self.isBlockedByRunningStandalone = false
 
-            // 2. Await authoritative HyperMac login status and query System Events for EVERY verified
-            //    candidate path off the main thread.
-            let hyperMacLoginEnabled = await LaunchAtLoginManager.shared.refreshSystemStatus()
-            guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
+            // 2. Migrate interval & schedule settings immediately and UNBLOCK camera monitoring
+            //    BEFORE awaiting System Events / Automation prompts so camera protection is never held up.
+            if PresenceLockMigration.migrateSettingsIfNeeded(to: self.defaults) {
+                if let migratedInterval = self.intervalStoreForReload?.loadCheckIntervalSeconds() {
+                    self.monitor.updateCheckInterval(migratedInterval)
+                }
+                if let migratedSchedule = self.scheduleStoreForReload?.loadActiveSchedule() {
+                    self.monitor.updateActiveSchedule(migratedSchedule)
+                }
+            }
+            self.isMigratingLegacy = false
+            self.reconcileMonitorState()
 
-            let candidates = PresenceLockMigration.verifiedLegacyBundlePaths(extraPaths: runningExtraPaths)
+            // 3. Query System Events off the main thread for EVERY verified candidate path.
+            let candidates = PresenceLockMigration.verifiedLegacyBundlePaths(extraPaths: extraPaths)
             let precheckedStatuses: [String: Bool?]
-            if !candidates.isEmpty && !self.defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) {
+            if !candidates.isEmpty {
                 precheckedStatuses = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .utility).async {
                         var map: [String: Bool?] = [:]
@@ -412,35 +501,27 @@ public final class PresenceLockManager: ObservableObject {
             }
             guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
 
+            // 4. Refresh authoritative HyperMac login status AFTER System Events completes so any
+            //    toggle the user made while Automation was pending is respected.
+            let hyperMacLoginEnabled = await LaunchAtLoginManager.shared.refreshSystemStatus()
+            let observedLoginGen = LaunchAtLoginManager.shared.currentGeneration
+            guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
+
             let migration = PresenceLockMigration.migrateIfNeeded(
                 to: self.defaults,
                 isHyperMacLaunchAtLoginEnabled: hyperMacLoginEnabled,
-                extraBundlePaths: runningExtraPaths,
-                isLegacyLoginItemActive: { precheckedStatuses[$0] ?? false }
+                extraBundlePaths: extraPaths,
+                isLegacyLoginItemActive: { precheckedStatuses[$0] ?? nil }
             )
 
-            // 3. Reload newly migrated interval/schedule into the live monitor BEFORE unblocking it.
-            if migration.didMigrateSettings {
-                if let migratedInterval = self.intervalStoreForReload?.loadCheckIntervalSeconds() {
-                    self.monitor.updateCheckInterval(migratedInterval)
-                }
-                if let migratedSchedule = self.scheduleStoreForReload?.loadActiveSchedule() {
-                    self.monitor.updateActiveSchedule(migratedSchedule)
-                }
-            }
-
-            // 4. Standalone is confirmed gone & settings loaded: unblock and start monitoring!
-            self.isMigratingLegacy = false
-            self.isBlockedByRunningStandalone = false
-            self.reconcileMonitorState()
-
-            // 5. Ordered, fail-closed Launch at Login migration & verified bundle retirement across ALL copies.
+            // 5. Ordered, fail-closed Launch at Login migration & verified bundle retirement across resolved copies.
             let allPaths = migration.allLegacyBundlePaths
             let loginPaths = migration.confirmedLoginItemPaths
             if migration.needsLaunchAtLoginConfirmation {
                 self.pendingConfirmationLegacyBundlePaths = allPaths
                 self.needsLaunchAtLoginConfirmation = true
             } else if migration.shouldEnableLaunchAtLogin {
+                guard LaunchAtLoginManager.shared.currentGeneration == observedLoginGen else { return }
                 LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
                     guard let self, succeeded else { return }
                     Task { @MainActor [weak self] in
@@ -459,24 +540,38 @@ public final class PresenceLockManager: ObservableObject {
                     expectedGeneration: migGen,
                     markCompleteIfNoIndeterminate: !migration.loginStatusIndeterminate
                 )
+            } else if candidates.isEmpty && !migration.loginStatusIndeterminate {
+                for stalePath in extraPaths {
+                    self.clearRetiredStandalonePath(stalePath)
+                }
             }
         }
     }
 
-    /// Revalidates `migrationGeneration` and standalone liveness on MainActor immediately BEFORE
-    /// each destructive step (login-item removal, then each verified bundle Trash).
+    /// Revalidates `isStarted`, `migrationGeneration`, and standalone liveness on MainActor AND
+    /// immediately inside the utility-queue closure before each destructive step (login-item removal
+    /// and verified bundle Trash) so a late relaunch during queue scheduling cannot be trashed.
     private func retireLegacyPathsSafely(
         loginItemPaths: [String],
         bundlePaths: [String],
         expectedGeneration: UInt64,
         markCompleteIfNoIndeterminate: Bool
     ) async {
+        let guardState = retirementGuard
         for path in loginItemPaths {
-            guard migrationGeneration == expectedGeneration,
+            guard isStarted,
+                  migrationGeneration == expectedGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return }
             let removed: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
+                    guard guardState.canRetire(expectedGeneration: expectedGeneration),
+                          NSRunningApplication.runningApplications(
+                            withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier
+                          ).isEmpty else {
+                        cont.resume(returning: false)
+                        return
+                    }
                     cont.resume(returning: LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: path))
                 }
             }
@@ -484,18 +579,31 @@ public final class PresenceLockManager: ObservableObject {
         }
         var allRetired = true
         for path in bundlePaths {
-            guard migrationGeneration == expectedGeneration,
+            guard isStarted,
+                  migrationGeneration == expectedGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return }
             let retired: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
+                    guard guardState.canRetire(expectedGeneration: expectedGeneration),
+                          NSRunningApplication.runningApplications(
+                            withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier
+                          ).isEmpty else {
+                        cont.resume(returning: false)
+                        return
+                    }
                     cont.resume(returning: PresenceLockMigration.retireVerifiedLegacyBundle(at: path))
                 }
             }
-            if !retired { allRetired = false }
+            if retired {
+                clearRetiredStandalonePath(path)
+            } else {
+                allRetired = false
+            }
         }
         guard allRetired,
               markCompleteIfNoIndeterminate,
+              isStarted,
               migrationGeneration == expectedGeneration,
               !isBlockedByRunningStandalone,
               !hasRunningStandaloneProvider() else { return }
@@ -505,11 +613,12 @@ public final class PresenceLockManager: ObservableObject {
     /// User confirmed enabling HyperMac Launch at Login to replace an SMAppService-only standalone app.
     public func confirmEnableLaunchAtLoginAndRetireLegacy() {
         guard !isBlockedByRunningStandalone, !isMigratingLegacy, !hasRunningStandaloneProvider() else { return }
-        let paths = pendingConfirmationLegacyBundlePaths
+        migrationGeneration &+= 1
         let migGen = migrationGeneration
+        let paths = pendingConfirmationLegacyBundlePaths
+        needsLaunchAtLoginConfirmation = false
         LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
             guard let self, succeeded, self.migrationGeneration == migGen else { return }
-            self.needsLaunchAtLoginConfirmation = false
             Task { @MainActor [weak self] in
                 await self?.retireLegacyPathsSafely(
                     loginItemPaths: [],
@@ -524,8 +633,9 @@ public final class PresenceLockManager: ObservableObject {
     /// User chose not to enable HyperMac Launch at Login; retire verified old bundles and finish migration.
     public func dismissLaunchAtLoginConfirmationAndRetireLegacy() {
         guard !isBlockedByRunningStandalone, !isMigratingLegacy, !hasRunningStandaloneProvider() else { return }
-        let paths = pendingConfirmationLegacyBundlePaths
+        migrationGeneration &+= 1
         let migGen = migrationGeneration
+        let paths = pendingConfirmationLegacyBundlePaths
         needsLaunchAtLoginConfirmation = false
         Task { @MainActor [weak self] in
             await self?.retireLegacyPathsSafely(
@@ -573,6 +683,7 @@ public final class PresenceLockManager: ObservableObject {
 
     public func stopSync() {
         commitAllPendingInputs()
+        migrationGeneration &+= 1
         migrationTask?.cancel()
         migrationTask = nil
         pendingMonitorTask?.cancel()
@@ -669,6 +780,8 @@ public final class PresenceLockManager: ObservableObject {
 
     public func applyDefaultOfficeHours() {
         scheduleValidationError = nil
+        scheduleStartText = ActiveSchedule.defaultOfficeHours.start.formatted
+        scheduleEndText = ActiveSchedule.defaultOfficeHours.end.formatted
         monitor.updateActiveSchedule(.defaultOfficeHours)
     }
 
