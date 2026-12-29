@@ -64,17 +64,29 @@ public struct VietnameseTelexConfig: Equatable, Sendable {
 
 /// Modifier-only hotkey detector (adapted from dKey MIT `ModTap`):
 /// Fires when a key of the exact combo (default ⌃⇧) is released right after the combo was pressed.
-/// Any intervening normal key, mouse click, or extra modifier cancels the pending tap.
+/// Any intervening normal key, mouse click, Caps Lock transition, or extra modifier cancels the pending tap.
 public struct ModifierTapDetector: Equatable, Sendable {
     public var prev: UInt64 = 0
     public var armed: Bool = false
+    public var prevCapsLock: Bool? = nil
 
-    public init(prev: UInt64 = 0, armed: Bool = false) {
+    public init(prev: UInt64 = 0, armed: Bool = false, prevCapsLock: Bool? = nil) {
         self.prev = prev
         self.armed = armed
+        self.prevCapsLock = prevCapsLock
     }
 
-    public mutating func handleFlags(_ mods: UInt64, target: UInt64) -> Bool {
+    public mutating func handleFlags(_ mods: UInt64, target: UInt64, capsLockOn: Bool? = nil) -> Bool {
+        if let caps = capsLockOn {
+            if let oldCaps = prevCapsLock, oldCaps != caps {
+                // Caps Lock toggled mid-hold: cancel armed tap while allowing steady Caps Lock ON.
+                prevCapsLock = caps
+                prev = mods
+                armed = false
+                return false
+            }
+            prevCapsLock = caps
+        }
         if mods == prev { return false }
         defer { prev = mods }
         if mods & ~prev != 0 {
@@ -106,7 +118,8 @@ public enum VietnameseTelexRules {
 
     private static let nbspPrefixes = [
         "com.google.chrome", "com.microsoft.edge", "com.brave.browser", "company.thebrowser.",
-        "com.vivaldi.", "com.operasoftware.operagx", "ru.yandex.desktop.yandex-browser", "org.chromium.chromium",
+        "com.vivaldi.", "com.operasoftware.operagx", "ru.yandex.desktop.yandex-browser",
+        "org.chromium.chromium", "com.coccoc.",
     ]
     private static let zwnjPrefixes = [
         "com.apple.safari", "org.mozilla.firefox", "app.zen-browser.", "com.kagi.kagimacos",
@@ -158,20 +171,6 @@ public enum VietnameseTelexRules {
     private static let loweredRemoteDesktopBundleIDs: Set<String> = Set(
         ClientPolicy.forcePassthroughBundleIDs.map { $0.lowercased() }
     )
-
-    private static let browserBundlePrefixes: [String] = [
-        "com.google.chrome", "com.microsoft.edgemac", "com.microsoft.edge",
-        "com.brave.browser", "company.thebrowser.", "com.vivaldi.",
-        "com.operasoftware.opera", "ru.yandex.desktop.yandex-browser",
-        "org.chromium.chromium", "com.apple.safari", "org.mozilla.firefox",
-        "app.zen-browser.", "com.kagi.kagimacos",
-    ]
-
-    public static func isBrowserBundle(_ bundleID: String?) -> Bool {
-        guard let bundleID, !bundleID.isEmpty else { return false }
-        let lowered = bundleID.lowercased()
-        return browserBundlePrefixes.contains { lowered.hasPrefix($0) }
-    }
 
     /// Returns true for Remote Desktop / VM / screen-sharing apps (vendored `TelexCore.ClientPolicy`)
     /// OR browser tabs hosting Chrome Remote Desktop (`ClientPolicy.isRemoteDesktopURL`)
@@ -341,6 +340,20 @@ public struct VietnameseTelexSession: Sendable {
         engine.englishWordRestore = config.smartEnglishRestore
         engine.contextualEnglish = config.smartEnglishRestore
         engine.collisionPrefersVietnamese = true
+    }
+
+    /// Fast pre-check used by `VietnameseTelexTapBridge` to avoid AX queries on keys that
+    /// immediately pass through (Cmd/Ctrl/Opt shortcuts, autorepeat, Escape, navigation keys).
+    public static func isAlwaysPassThroughKey(
+        keyCode: Int64,
+        flags: CGEventFlags,
+        isAutoRepeat: Bool
+    ) -> Bool {
+        if !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty { return true }
+        if isAutoRepeat { return true }
+        if keyCode == Self.keyCodeEscape { return true }
+        if Self.navigationKeyCodes.contains(keyCode) { return true }
+        return false
     }
 
     public mutating func handleKeyDown(

@@ -83,18 +83,54 @@ struct PresenceLockIntegrationTests {
 
         target.set(20.0, forKey: "PresenceLock.checkIntervalSeconds")
 
-        // Even when System Events returns false (SMAppService-only registration #86), active SMAppService record
-        // with verified bundle STILL migrates Launch at Login!
+        // When System Events returns false while exact verified saved bundle has SMAppService hint and
+        // HyperMac Launch at Login is off: ask confirmation instead of guessing or silently trashing (#47, #110, #123)!
         let res = PresenceLockMigration.migrateIfNeeded(
             from: legacy,
             to: target,
+            isHyperMacLaunchAtLoginEnabled: false,
             isLegacyLoginItemActive: { _ in false },
-            verifyBundle: { _ in true }
+            verifyBundle: { $0 == "/Applications/PresenceLock.app" }
         )
         #expect(res.didMigrateSettings == true)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 20.0) // preserved
         #expect(target.integer(forKey: "PresenceLock.activeSchedule.endMinutes") == 1070) // migrated!
-        #expect(res.shouldEnableLaunchAtLogin == true)
+        #expect(res.shouldEnableLaunchAtLogin == false) // never silently guesses from stale pref
+        #expect(res.needsLaunchAtLoginConfirmation == true) // prompts user instead of losing SMAppService startup
+        #expect(res.shouldRetireLegacyArtifacts == false) // does not silently trash before user confirms
+        #expect(target.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) == false)
+
+        // When HyperMac Launch at Login is ALREADY enabled, verified bundle can retire cleanly without prompt
+        let resAlreadyOn = PresenceLockMigration.migrateIfNeeded(
+            from: legacy,
+            to: target,
+            isHyperMacLaunchAtLoginEnabled: true,
+            isLegacyLoginItemActive: { _ in false },
+            verifyBundle: { $0 == "/Applications/PresenceLock.app" }
+        )
+        #expect(resAlreadyOn.needsLaunchAtLoginConfirmation == false)
+        #expect(resAlreadyOn.shouldRetireLegacyArtifacts == true)
+
+        // Stale saved path pointing to an unverified bundle MUST NEVER query or unregister System Events (#122)
+        let legacySuiteUnverified = "com.opensource.hypermac.tests.legacyU.\(UUID().uuidString)"
+        let targetSuiteUnverified = "com.opensource.hypermac.tests.targetU.\(UUID().uuidString)"
+        let legacyU = UserDefaults(suiteName: legacySuiteUnverified)!
+        let targetU = UserDefaults(suiteName: targetSuiteUnverified)!
+        defer {
+            legacyU.removePersistentDomain(forName: legacySuiteUnverified)
+            targetU.removePersistentDomain(forName: targetSuiteUnverified)
+        }
+        legacyU.set("/Applications/OtherApp.app", forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath")
+        var queriedPaths: [String] = []
+        let unverifiedRes = PresenceLockMigration.migrateIfNeeded(
+            from: legacyU,
+            to: targetU,
+            isLegacyLoginItemActive: { path in queriedPaths.append(path); return true },
+            verifyBundle: { _ in false }
+        )
+        #expect(queriedPaths.isEmpty)
+        #expect(unverifiedRes.shouldEnableLaunchAtLogin == false)
+        #expect(unverifiedRes.shouldRetireLegacyArtifacts == false)
 
         // 2. When System Events is unavailable (nil) and verified bundle exists without autoRegisteredBundlePath,
         //    migration stays pending (NOT marked complete) so manual login items aren't lost (#94)
@@ -124,6 +160,50 @@ struct PresenceLockIntegrationTests {
         )
         #expect(refused == false)
         #expect(trashed == false)
+    }
+
+    @Test @MainActor func presenceLockManagerBlocksMonitoringWhileStandaloneIsRunningOrRefusesQuit() async {
+        // #109, #112, #120: When standalone PresenceLock is running (or fails to terminate),
+        // camera hotplug, inhibitors, feature toggles, and popover opens MUST NOT start a competing monitor.
+        let suite = "com.opensource.hypermac.tests.plblock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let monday10 = utc.date(from: DateComponents(calendar: utc, timeZone: utc.timeZone, year: 2026, month: 12, day: 28, hour: 10, minute: 0))!
+
+        let monitor = PresenceMonitor(
+            checker: MockAuthorizedChecker(),
+            screenLocker: DryRunScreenLocker(),
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: MockTimerScheduler(),
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        let manager = PresenceLockManager(
+            monitor: monitor,
+            defaults: defaults,
+            observeHyperMacManagers: false,
+            cameraHardwareProvider: { true },
+            shouldPerformLegacyMigration: true,
+            standaloneTerminationProvider: { false }, // simulates standalone refusing terminate()
+            hasRunningStandaloneProvider: { true }
+        )
+        manager.startIfEnabled()
+        #expect(manager.isBlockedByRunningStandalone == true)
+
+        // Even after camera notification, inhibitor toggle, and popover open, monitor stays idle
+        NotificationCenter.default.post(name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        manager.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        manager.setPopoverVisible(true)
+        for _ in 0..<8 { await Task.yield() }
+        #expect(manager.isBlockedByRunningStandalone == true)
+        #expect(manager.snapshot.state == .idle)
+        #expect(defaults.bool(forKey: PresenceLockMigration.migratedFlagKey) == false)
+        manager.stopSync()
     }
 
     @Test func activeScheduleDefaultWeekdaysAndDST() {
@@ -458,7 +538,7 @@ struct PresenceLockIntegrationTests {
         let mgr = LaunchAtLoginManager(
             defaults: defaults,
             registerFn: { _ in state.set(true) },
-            unregisterFn: { state.set(false) },
+            unregisterFn: { _ in state.set(false) },
             checkStatusFn: { _ in state.get() },
             autoCheckOnInit: true
         )

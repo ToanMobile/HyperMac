@@ -248,6 +248,20 @@ struct VietnameseTelexTests {
         #expect(!step(ctrl | shift))
         #expect(!step(ctrl))
         #expect(!step(0))
+
+        // Intervening Caps Lock toggle cancels armed tap (#130), while steady Caps Lock ON still toggles!
+        var capsDet = ModifierTapDetector()
+        func capsStep(_ mods: UInt64, caps: Bool) -> Bool { capsDet.handleFlags(mods, target: target, capsLockOn: caps) }
+        #expect(!capsStep(ctrl | shift, caps: false))
+        #expect(!capsStep(ctrl | shift, caps: true)) // toggled Caps Lock -> cancels
+        #expect(!capsStep(ctrl, caps: true))
+        #expect(!capsStep(0, caps: true))
+
+        // Fresh detector with steady Caps Lock ON from the very first event MUST still toggle
+        var steadyCaps = ModifierTapDetector()
+        func steadyStep(_ mods: UInt64, caps: Bool) -> Bool { steadyCaps.handleFlags(mods, target: target, capsLockOn: caps) }
+        #expect(!steadyStep(ctrl | shift, caps: true))
+        #expect(steadyStep(ctrl, caps: true))
     }
 
     @Test func backspaceUndoesEnglishRestorationAndRespectsFocusChange() {
@@ -258,7 +272,7 @@ struct VietnameseTelexTests {
         let undoAction = session.handleKeyDown(keyCode: 51, characters: "", flags: [], isAutoRepeat: false)
         #expect(undoAction == .replace(backspaces: 5, insert: "tét ", repostOriginalKey: false))
 
-        // #100: Printable boundary ('.' or Space) that moves focus to another field MUST NOT reopen prior word
+        // #100, #106, #116, #125, #126: Focus continuity across boundaries, mid-word, and nil tokens
         let bridge = VietnameseTelexTapBridge()
         bridge.configure(
             config: .default,
@@ -266,18 +280,44 @@ struct VietnameseTelexTests {
             hasExternalAppConflict: false,
             frontmostBundleID: "com.apple.TextEdit"
         )
+        // 1. Post-boundary focus change (101 -> 202) discards reopen
         _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false, focusedElementToken: 101)
         _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false, focusedElementToken: 101)
         _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false, focusedElementToken: 101)
         _ = bridge.processKeyEvent(keyCode: 47, characters: ".", flags: [], isAutoRepeat: false, focusedElementToken: 101)
-        // Field 2 (token 202) now has focus: Backspace + 's' MUST pass through without replacing with 'á'
         #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 202) == .passThrough)
         #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, focusedElementToken: 202) == .passThrough)
+
+        // 2. Post-boundary AX failure (101 -> nil) also discards reopen (#116, #125)
+        bridge.clearContext()
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 47, characters: ".", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: nil) == .passThrough)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, focusedElementToken: nil) == .passThrough)
+
+        // 3. Mid-word focus change (101 -> 202) resets composition so 's' in field 2 does NOT overwrite (#106, #126)
+        bridge.clearContext()
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, focusedElementToken: 202) == .passThrough)
+
+        // 4. Apps without AX focus (nil on every key, e.g. Electron/Ghostty) keep composing `tieengs` -> `tiếng`!
+        bridge.clearContext()
+        var out = ""
+        for ch in "tieengs" {
+            let act = bridge.processKeyEvent(keyCode: 0, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: nil)
+            apply(action: act, keyCode: 0, chars: String(ch), to: &out)
+        }
+        #expect(out == "tiếng")
     }
 
     @Test func autocompleteFixAndUtf16Chunking() {
-        // Per-app strategies
+        // Per-app strategies (including Cốc Cốc #108)
         #expect(VietnameseTelexRules.autocompleteFix(for: "com.google.Chrome") == .nbsp)
+        #expect(VietnameseTelexRules.autocompleteFix(for: "com.coccoc.Coccoc") == .nbsp)
         #expect(VietnameseTelexRules.autocompleteFix(for: "com.apple.Safari") == .zwnj)
         #expect(VietnameseTelexRules.autocompleteFix(for: "com.microsoft.Excel") == .quote)
         #expect(VietnameseTelexRules.autocompleteFix(for: "com.apple.Spotlight") == .spotlightAX)
@@ -440,6 +480,158 @@ struct VietnameseTelexTests {
         _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
         bridge.configure(config: .default, hasInputSourceConflict: true, hasExternalAppConflict: false)
         bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false) == .passThrough)
+
+        // flagsChanged immediately clears isSecureInputBlocked and allows ⌃⇧ toggle (#117)
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var cleared = 0
+            var toggled = 0
+            func incCleared() { lock.lock(); cleared += 1; lock.unlock() }
+            func incToggled() { lock.lock(); toggled += 1; lock.unlock() }
+            func snapshot() -> (Int, Int) { lock.lock(); defer { lock.unlock() }; return (cleared, toggled) }
+        }
+        let fbox = FlagBox()
+        bridge.configure(
+            config: .default,
+            hasInputSourceConflict: false,
+            hasExternalAppConflict: false,
+            isSecureInputBlocked: true,
+            onToggleVietnamese: { fbox.incToggled() },
+            onSecureInputCleared: { fbox.incCleared() }
+        )
+        bridge.handleFlagsChanged(flags: [.maskControl, .maskShift])
+        bridge.handleFlagsChanged(flags: [.maskControl])
+        let snap = fbox.snapshot()
+        #expect(snap.0 >= 1)
+        #expect(snap.1 == 1)
+    }
+
+    @Test func extractWebAreaURLFiltersDescendantLinksAndHandlesDeepTreesAndTimeouts() {
+        // #115, #129: Descendant AXLink with unrelated AXURL MUST NOT hide enclosing AXWebArea's CRD URL,
+        // and trees deeper than 12 hops MUST still reach AXWebArea; AX errors report traversalComplete == false.
+        final class FakeNode {
+            let role: String?
+            let url: URL?
+            let parent: FakeNode?
+            let failRole: Bool
+            init(role: String?, url: URL? = nil, parent: FakeNode? = nil, failRole: Bool = false) {
+                self.role = role; self.url = url; self.parent = parent; self.failRole = failRole
+            }
+        }
+        let crdURL = URL(string: "https://remotedesktop.google.com/access/session/1")!
+        let decoyLinkURL = URL(string: "https://example.com/help")!
+        let appNode = FakeNode(role: "AXApplication")
+        let webArea = FakeNode(role: "AXWebArea", url: crdURL, parent: appNode)
+        var cursor = webArea
+        for _ in 0..<15 {
+            cursor = FakeNode(role: "AXGroup", parent: cursor)
+        }
+        let linkNode = FakeNode(role: "AXLink", url: decoyLinkURL, parent: cursor)
+
+        let res = VietnameseTelexTapBridge.extractWebAreaURL(
+            startingAt: linkNode,
+            roleOf: { ($0.role, !$0.failRole) },
+            urlOf: { ($0.url, true) },
+            parentOf: { ($0.parent, true) }
+        )
+        #expect(res.url == crdURL)
+        #expect(res.traversalComplete == true)
+
+        let timedOut = FakeNode(role: nil, failRole: true)
+        let failedRes = VietnameseTelexTapBridge.extractWebAreaURL(
+            startingAt: timedOut,
+            roleOf: { ($0.role, !$0.failRole) },
+            urlOf: { ($0.url, true) },
+            parentOf: { ($0.parent, true) }
+        )
+        #expect(failedRes.url == nil)
+        #expect(failedRes.traversalComplete == false)
+    }
+
+    @Test @MainActor func disabledAndShortcutKeysSkipTargetResolutionAndSiblingFieldsHaveDistinctIdentities() {
+        // #107, #114, #128: Disabled/English/Cmd-shortcut keys MUST NOT invoke focusedTargetResolverOverride
+        let bridge = VietnameseTelexTapBridge()
+        var resolveCount = 0
+        bridge.focusedTargetResolverOverride = {
+            resolveCount += 1
+            return FocusedTargetSnapshot(identity: .testToken(1), bundleID: "com.google.Chrome")
+        }
+        let fakeProxy = OpaquePointer(bitPattern: 1)!
+        let aDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        var aChar: [UniChar] = [97]
+        aDown.keyboardSetUnicodeString(stringLength: 1, unicodeString: &aChar)
+
+        var disabledCfg = VietnameseTelexConfig.default
+        disabledCfg.isFeatureEnabled = false
+        bridge.configure(config: disabledCfg, hasInputSourceConflict: false, hasExternalAppConflict: false, frontmostBundleID: "com.google.Chrome")
+        _ = bridge.handleKeyDown(proxy: fakeProxy, event: aDown)
+        #expect(resolveCount == 0)
+
+        var engCfg = VietnameseTelexConfig.default
+        engCfg.isVietnameseEnabled = false
+        bridge.configure(config: engCfg, hasInputSourceConflict: false, hasExternalAppConflict: false, frontmostBundleID: "com.google.Chrome")
+        _ = bridge.handleKeyDown(proxy: fakeProxy, event: aDown)
+        #expect(resolveCount == 0)
+
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false, frontmostBundleID: "com.google.Chrome")
+        let cmdC = CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: true)!
+        cmdC.flags = .maskCommand
+        _ = bridge.handleKeyDown(proxy: fakeProxy, event: cmdC)
+        #expect(resolveCount == 0)
+
+        // Sibling NSTextFields sharing one NSWindow field editor MUST produce distinct identities (#116)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        let f1 = NSTextField(frame: NSRect(x: 10, y: 10, width: 80, height: 22))
+        let f2 = NSTextField(frame: NSRect(x: 10, y: 40, width: 80, height: 22))
+        window.contentView?.addSubview(f1)
+        window.contentView?.addSubview(f2)
+        window.makeFirstResponder(f1)
+        let id1 = VietnameseTelexTapBridge.responderIdentity(for: window)
+        window.makeFirstResponder(f2)
+        let id2 = VietnameseTelexTapBridge.responderIdentity(for: window)
+        #expect(id1 != id2)
+    }
+
+    @Test @MainActor func closedPopoverDetectsSecureInputDuringActiveComposition() async {
+        // #127: Typing 'hoa' with popover closed arms Secure Input polling so entering Secure Input
+        // without a click or app switch clears composition before subsequent 's'.
+        let suite = "com.opensource.hypermac.tests.securepoll.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var securePID: pid_t? = nil
+        let bridge = VietnameseTelexTapBridge()
+        let mgr = VietnameseTelexManager(
+            store: UserDefaultsVietnameseTelexConfigStore(suiteName: suite),
+            bridge: bridge,
+            isAccessibilityGrantedProvider: { true },
+            isTapActiveProvider: { true },
+            inputSourceProvider: { (kTISTypeKeyboardLayout as String, "com.apple.keylayout.ABC", "ABC") },
+            runningAppsProvider: { [] },
+            secureInputPIDProvider: { securePID }
+        )
+        defer { mgr.stop() }
+        mgr.refreshStatus()
+        #expect(mgr.status == .activeVietnamese)
+
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
+        #expect(bridge.hasActiveCompositionOrArmedTap == true)
+
+        // Enter Secure Input while popover remains closed
+        securePID = 99999
+        for _ in 0..<15 {
+            if case .secureInputBlocked = mgr.status { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        #expect(mgr.status == .secureInputBlocked(appName: "PID 99999"))
+
+        // Leave Secure Input -> composition MUST have been cleared so 's' passes through!
+        securePID = nil
+        mgr.refreshStatus()
+        #expect(mgr.status == .activeVietnamese)
         #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false) == .passThrough)
     }
 

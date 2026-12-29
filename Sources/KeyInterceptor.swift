@@ -177,6 +177,12 @@ internal func eventTapCallback(
         return Unmanaged.passUnretained(event)
     }
 
+    // Any real physical keyDown or flagsChanged reaching the session tap proves macOS Secure Input
+    // is no longer blocking events (even when consumed early by a shortcut, recorder, or AltTab).
+    if type == .keyDown || type == .flagsChanged {
+        VietnameseTelexTapBridge.shared.notePhysicalEventReceived()
+    }
+
     // Cancel any armed ⌃⇧ modifier tap on EVERY non-synthetic keyDown and mouseDown BEFORE
     // shortcut/chord/recording/overlay branches so e.g. ⌃⇧K or ⌃⇧-click never toggles V/E.
     if type == .keyDown {

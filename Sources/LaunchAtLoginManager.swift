@@ -11,7 +11,7 @@ public class LaunchAtLoginManager: ObservableObject {
     private let queue = DispatchQueue(label: "com.opensource.hypermac.launch-at-login")
     private let defaults: UserDefaults
     private let registerFn: @Sendable (String) -> Void
-    private let unregisterFn: @Sendable () -> Void
+    private let unregisterFn: @Sendable (String) -> Void
     private let checkStatusFn: @Sendable (String) -> Bool
     private let appPathProvider: @Sendable () -> String
     private var operationGeneration: UInt64 = 0
@@ -20,7 +20,7 @@ public class LaunchAtLoginManager: ObservableObject {
         self.init(
             defaults: .standard,
             registerFn: { Self.registerLaunchAtLogin(appPath: $0) },
-            unregisterFn: { Self.unregisterLaunchAtLogin() },
+            unregisterFn: { Self.unregisterLaunchAtLogin(appPath: $0) },
             checkStatusFn: { Self.isSystemLaunchAtLoginActive(appPath: $0) },
             appPathProvider: { Self.currentAppPath },
             autoCheckOnInit: true
@@ -30,7 +30,7 @@ public class LaunchAtLoginManager: ObservableObject {
     internal init(
         defaults: UserDefaults,
         registerFn: @escaping @Sendable (String) -> Void,
-        unregisterFn: @escaping @Sendable () -> Void,
+        unregisterFn: @escaping @Sendable (String) -> Void,
         checkStatusFn: @escaping @Sendable (String) -> Bool,
         appPathProvider: @escaping @Sendable () -> String = { "/Applications/HyperMac.app" },
         autoCheckOnInit: Bool = true
@@ -63,7 +63,7 @@ public class LaunchAtLoginManager: ObservableObject {
             if enabled {
                 registerFn(appPath)
             } else {
-                unregisterFn()
+                unregisterFn(appPath)
             }
 
             let actualStatus = checkStatusFn(appPath)
@@ -141,6 +141,40 @@ public class LaunchAtLoginManager: ObservableObject {
 
     // MARK: - System Registration (SMAppService + System Events Fallback)
 
+    nonisolated private static func escapeForAppleScript(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    /// Returns paths of System Events login items named `"HyperMac"` (for cleaning up old copies
+    /// from build/Downloads whose verified bundle ID is `com.opensource.hypermac`).
+    nonisolated private static func hyperMacLoginItemPaths() -> [String] {
+        let script = """
+        tell application "System Events"
+            set outPaths to {}
+            repeat with itm in (every login item whose name is "HyperMac")
+                set end of outPaths to (path of itm)
+            end repeat
+            set AppleScript's text item delimiters to linefeed
+            return outPaths as text
+        end tell
+        """
+        guard let raw = runAppleScript(script), !raw.isEmpty else { return [] }
+        return raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    nonisolated private static func removeSystemEventsLoginItem(atExactPath path: String) {
+        let escaped = escapeForAppleScript(path)
+        let script = """
+        tell application "System Events"
+            if exists (first login item whose path is "\(escaped)") then
+                delete (every login item whose path is "\(escaped)")
+            end if
+        end tell
+        """
+        runAppleScript(script)
+    }
+
     nonisolated private static func registerLaunchAtLogin(appPath: String) {
         if #available(macOS 13.0, *) {
             do {
@@ -152,18 +186,26 @@ public class LaunchAtLoginManager: ObservableObject {
             }
         }
 
-        // Always ensure presence in System Events login items for complete launch reliability
+        // Remove duplicate verified com.opensource.hypermac login items at stale paths (e.g. build/ or Downloads/)
+        // so two HyperMac copies are never both registered, then ensure exact `appPath` is registered.
+        for existingPath in hyperMacLoginItemPaths() where existingPath != appPath {
+            if Bundle(path: existingPath)?.bundleIdentifier == "com.opensource.hypermac" {
+                removeSystemEventsLoginItem(atExactPath: existingPath)
+            }
+        }
+
+        let escaped = escapeForAppleScript(appPath)
         let script = """
         tell application "System Events"
-            if not (exists (first login item whose name is "HyperMac")) then
-                make login item at end with properties {path:"\(appPath)", hidden:false, name:"HyperMac"}
+            if not (exists (first login item whose path is "\(escaped)")) then
+                make login item at end with properties {path:"\(escaped)", hidden:false, name:"HyperMac"}
             end if
         end tell
         """
         runAppleScript(script)
     }
 
-    nonisolated private static func unregisterLaunchAtLogin() {
+    nonisolated private static func unregisterLaunchAtLogin(appPath: String) {
         if #available(macOS 13.0, *) {
             do {
                 if SMAppService.mainApp.status == .enabled {
@@ -174,12 +216,14 @@ public class LaunchAtLoginManager: ObservableObject {
             }
         }
 
-        let script = """
-        tell application "System Events"
-            delete (every login item whose name is "HyperMac")
-        end tell
-        """
-        runAppleScript(script)
+        // Remove the exact current `appPath` plus any older verified `com.opensource.hypermac` login item
+        // from another path (without ever deleting an unrelated app named HyperMac).
+        removeSystemEventsLoginItem(atExactPath: appPath)
+        for existingPath in hyperMacLoginItemPaths() where existingPath != appPath {
+            if Bundle(path: existingPath)?.bundleIdentifier == "com.opensource.hypermac" {
+                removeSystemEventsLoginItem(atExactPath: existingPath)
+            }
+        }
     }
 
     nonisolated private static func isSystemLaunchAtLoginActive(appPath: String) -> Bool {
@@ -189,9 +233,10 @@ public class LaunchAtLoginManager: ObservableObject {
             }
         }
 
+        let escaped = escapeForAppleScript(appPath)
         let script = """
         tell application "System Events"
-            return exists (first login item whose name is "HyperMac")
+            return exists (first login item whose path is "\(escaped)")
         end tell
         """
         let result = runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -20,32 +20,61 @@ for arg in "$@"; do
     esac
 done
 
-is_bundle_running() {
-    local bundle_id="$1"
-    swift -e 'import AppKit; exit(NSRunningApplication.runningApplications(withBundleIdentifier: CommandLine.arguments[1]).isEmpty ? 1 : 0)' "$bundle_id" >/dev/null 2>&1
+read_bundle_id() {
+    local app_path="$1"
+    if [ ! -f "${app_path}/Contents/Info.plist" ]; then
+        return 0
+    fi
+    plutil -extract CFBundleIdentifier raw "${app_path}/Contents/Info.plist" 2>/dev/null || true
 }
 
 graceful_quit_app() {
     local bundle_id="$1"
-    if ! is_bundle_running "$bundle_id"; then
+    local rc=0
+    # Single in-process Swift helper (never 150 forks) that terminates matching apps by bundle ID,
+    # pumps RunLoop.main AND verifies PID liveness via kill(pid, 0) up to 15s (covering 2-fan 4s
+    # helper timeouts + verification + battery cleanup).
+    # Exit codes: 0 = exited or not running, 2 = timeout, any other nonzero = Swift runtime error.
+    TARGET_BUNDLE_ID="$bundle_id" swift -e '
+import AppKit
+import Darwin
+
+guard let bundleID = ProcessInfo.processInfo.environment["TARGET_BUNDLE_ID"], !bundleID.isEmpty else {
+    fputs("❌ Missing TARGET_BUNDLE_ID\n", stderr)
+    exit(1)
+}
+let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated }
+if apps.isEmpty {
+    exit(0)
+}
+let pids = apps.map(\.processIdentifier)
+for app in apps {
+    _ = app.terminate()
+}
+let deadline = Date().addingTimeInterval(15.0)
+while Date() < deadline {
+    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+    let allDead = pids.allSatisfy { pid in
+        if kill(pid, 0) == 0 { return false }
+        return errno == ESRCH
+    }
+    if allDead {
+        exit(0)
+    }
+}
+fputs("❌ \(bundleID) did not finish graceful cleanup within 15s\n", stderr)
+exit(2)
+' || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
         return 0
+    elif [ "$rc" -eq 2 ]; then
+        echo "❌ ${bundle_id} vẫn đang hoàn tất dọn dẹp phần cứng sau 15 giây — hủy cài đặt để tránh cắt ngang cleanup." >&2
+        exit 1
+    else
+        echo "❌ Không kiểm tra được trạng thái tiến trình ${bundle_id} (swift exit ${rc}) — hủy cài đặt để tránh ghi đè app đang chạy." >&2
+        exit 1
     fi
-
-    # Request normal AppKit termination strictly by bundle identifier (never by bare process name,
-    # and without requiring Automation permission) so applicationWillTerminate flushes fan/battery/
-    # clipboard/PresenceLock state cleanly.
-    swift -e 'import AppKit; for app in NSRunningApplication.runningApplications(withBundleIdentifier: CommandLine.arguments[1]) { _ = app.terminate() }' "$bundle_id" >/dev/null 2>&1 || true
-
-    # Wait up to 15s (covers 2-fan Macs with sequential 4s helper timeouts + verification + battery cleanup).
-    for _ in $(seq 1 150); do
-        if ! is_bundle_running "$bundle_id"; then
-            return 0
-        fi
-        sleep 0.1
-    done
-
-    echo "❌ ${bundle_id} vẫn đang hoàn tất dọn dẹp phần cứng sau 15 giây — hủy cài đặt để tránh cắt ngang cleanup." >&2
-    exit 1
 }
 
 # ── Step 0: Terminate existing instances gracefully ──
@@ -217,22 +246,44 @@ fi
 # HyperMac reads its preferences & login status on launch, migrates Launch at Login first,
 # and only then safely retires the verified com.local.PresenceLock bundle and login item.
 echo "🚀 Installing to /Applications/HyperMac.app..."
+if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
+    if [ -e /Applications/HyperMac.app ]; then
+        EXISTING_ID="$(read_bundle_id /Applications/HyperMac.app)"
+        if [ "$EXISTING_ID" != "com.opensource.hypermac" ]; then
+            echo "❌ /Applications/HyperMac.app có CFBundleIdentifier='${EXISTING_ID}' (không phải com.opensource.hypermac) — hủy cài đặt." >&2
+            exit 1
+        fi
+    fi
+fi
+
+# Verify legacy DisplayControl.app before quitting/retiring (never delete by filename alone).
+REMOVE_LEGACY_DISPLAYCONTROL=false
+if [ -d /Applications/DisplayControl.app ]; then
+    DC_ID="$(read_bundle_id /Applications/DisplayControl.app)"
+    if [ "$DC_ID" = "com.opensource.hypermac" ] || [ "$DC_ID" = "com.local.DisplayControl" ]; then
+        graceful_quit_app "$DC_ID"
+        REMOVE_LEGACY_DISPLAYCONTROL=true
+    fi
+fi
+
 graceful_quit_app "com.opensource.hypermac"
 graceful_quit_app "com.local.PresenceLock"
 STAGE="/Applications/HyperMac.app.new.$$"
 BACKUP="/Applications/HyperMac.app.bak.$$"
 rm -rf "${STAGE}" "${BACKUP}"
 cp -R "${APP_DIR}" "${STAGE}"
-if [ -e /Applications/HyperMac.app ]; then
+if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     mv /Applications/HyperMac.app "${BACKUP}"
 fi
 if ! mv "${STAGE}" /Applications/HyperMac.app; then
-    if [ -e "${BACKUP}" ]; then
+    if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
         mv "${BACKUP}" /Applications/HyperMac.app
     fi
     exit 1
 fi
-rm -rf /Applications/DisplayControl.app 2>/dev/null || true
+if [ "$REMOVE_LEGACY_DISPLAYCONTROL" = "true" ]; then
+    rm -rf /Applications/DisplayControl.app 2>/dev/null || true
+fi
 
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."

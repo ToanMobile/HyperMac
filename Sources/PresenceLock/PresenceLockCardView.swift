@@ -62,8 +62,38 @@ public struct PresenceLockCardView: View {
                 .labelsHidden()
             }
 
+            // One-time confirmation banner when an SMAppService-only standalone PresenceLock.app exists
+            // and HyperMac's Launch at Login is off (avoids silently guessing or silently losing startup).
+            if manager.needsLaunchAtLoginConfirmation {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: FS.caption, weight: .semibold))
+                            .foregroundStyle(Tone.warn)
+                        Text(tr("Bản PresenceLock cũ có thể đang tự bật khi khởi động máy. Bật Khởi động cùng macOS cho HyperMac rồi dọn bản cũ?", "Standalone PresenceLock may be set to start at login. Enable Launch at Login for HyperMac and retire the old app?"))
+                            .font(.system(size: FS.caption))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 6) {
+                        Button(tr("Bật & dọn bản cũ", "Enable & Retire")) {
+                            manager.confirmEnableLaunchAtLoginAndRetireLegacy()
+                        }
+                        .font(.system(size: FS.caption, weight: .semibold))
+                        .controlSize(.mini)
+                        Button(tr("Không cần", "Skip")) {
+                            manager.dismissLaunchAtLoginConfirmationAndRetireLegacy()
+                        }
+                        .font(.system(size: FS.caption))
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(7)
+                .background(RoundedRectangle(cornerRadius: Rad.sm).fill(Tone.warn.opacity(0.12)))
+            }
+
             // Camera Permission warning banner when enabled, camera hardware exists, and missing
-            if manager.isFeatureEnabled && manager.hasCameraHardware && manager.snapshot.state == .permissionRequired {
+            if manager.isFeatureEnabled && manager.hasCameraHardware && !manager.isBlockedByRunningStandalone && manager.snapshot.state == .permissionRequired {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "camera.fill")
                         .font(.system(size: FS.caption, weight: .semibold))
