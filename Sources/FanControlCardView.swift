@@ -374,10 +374,17 @@ struct FanControlCardView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Color.accentColor)
         } else if fan.safetyTripped {
-            Label(tr("Quá nóng: quạt do hệ thống điều khiển.", "Too hot: fan under system control."),
-                  systemImage: "flame.fill")
-                .font(.system(size: FS.caption))
-                .foregroundStyle(.red)
+            if fan.safetyTripCause == .missingSensor {
+                Label(tr("Thiếu dữ liệu cảm biến: quạt do hệ thống điều khiển.", "Sensor unavailable: fan under system control."),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: FS.caption))
+                    .foregroundStyle(.orange)
+            } else {
+                Label(tr("Quá nóng: quạt do hệ thống điều khiển.", "Too hot: fan under system control."),
+                      systemImage: "flame.fill")
+                    .font(.system(size: FS.caption))
+                    .foregroundStyle(.red)
+            }
         }
     }
 

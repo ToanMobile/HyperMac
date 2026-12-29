@@ -106,18 +106,18 @@ public struct FanCurveProfile: Codable, Equatable, Sendable {
         return abs(desiredPercent - currentPercent) >= minDelta
     }
 
-    public static func load() -> FanCurveProfile {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    public static func load(from defaults: UserDefaults = .standard) -> FanCurveProfile {
+        guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode(FanCurveProfile.self, from: data) else {
             return .defaultProfile
         }
         return FanCurveProfile(source: decoded.source, nodes: decoded.nodes)
     }
 
-    public func save() {
+    public func save(to defaults: UserDefaults = .standard) {
         let clean = FanCurveProfile(source: source, nodes: nodes)
         if let data = try? JSONEncoder().encode(clean) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+            defaults.set(data, forKey: Self.storageKey)
         }
     }
 }

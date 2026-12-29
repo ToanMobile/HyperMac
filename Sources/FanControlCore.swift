@@ -60,7 +60,9 @@ enum FanTargetSpec: Equatable, Sendable {
         }
     }
 
-    func resolveTargets(for channels: [FanChannel], peakTempC: Double? = nil) -> [Int] {
+    /// Resolves per-channel integer RPM targets; returns `nil` if any channel has an invalid/NaN range.
+    func resolveTargets(for channels: [FanChannel], peakTempC: Double? = nil) -> [Int]? {
+        guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange) else { return nil }
         switch self {
         case .proportional(let ratio):
             let clamped = min(max(ratio, 0), 1)
@@ -81,11 +83,18 @@ enum FanTargetSpec: Equatable, Sendable {
         }
     }
 
-    func isHighCooling(for channels: [FanChannel]) -> Bool {
-        guard !channels.isEmpty else { return false }
-        let targets = resolveTargets(for: channels, peakTempC: FanControlCore.lowSpeedMaxSafeTempC)
+    /// Evaluates high-cooling eligibility against the ACTUAL temperature (no fabricated peak).
+    func isHighCooling(for channels: [FanChannel], peakTempC: Double? = nil) -> Bool {
+        guard let targets = resolveTargets(for: channels, peakTempC: peakTempC) else { return false }
         return zip(channels, targets).allSatisfy { ch, target in
-            ch.maximum > 0 && Double(target) >= ch.maximum * FanControlCore.highCoolingRatioThreshold
+            let meetsRatio = ch.maximum > 0 && Double(target) >= ch.maximum * FanControlCore.highCoolingRatioThreshold
+            let fasterThanActual: Bool
+            if let actual = ch.actual, actual.isFinite {
+                fasterThanActual = Double(target) >= ch.maximum * 0.65 && Double(target) >= min(ch.maximum, actual) + 100
+            } else {
+                fasterThanActual = false
+            }
+            return meetsRatio || fasterThanActual
         }
     }
 }
@@ -116,7 +125,7 @@ protocol FanHardware: Sendable {
 }
 
 enum FanOperationResult: Equatable {
-    case applied
+    case applied(targets: [Int: Int])
     case automatic
     case restoredAfterFailure(fan: Int?, reason: FanWriteFailure)
     case unconfirmed
@@ -131,9 +140,9 @@ enum FanOperationResult: Equatable {
 final class FanControlCore: @unchecked Sendable {
     /// Accounts for integer RPM rounding (e.g. `round(7199 * 0.80) / 7199 = 0.79997`).
     static let highCoolingRatioThreshold: Double = 0.795
-    /// Max peak temperature allowed when pinning fans below high cooling (< 80%).
+    /// Max peak temperature allowed when setting lower manual speeds (< 80% and not speeding up).
     static let lowSpeedMaxSafeTempC: Double = 95.0
-    /// Max peak temperature allowed even at high cooling (>= 80% and not slower than current RPM).
+    /// Max peak temperature allowed even for high-cooling overrides.
     static let highSpeedMaxSafeTempC: Double = 105.0
     /// Hysteresis temperature required to auto-clear a latched `safetyTripped` state in System mode.
     static let recoveryTempC: Double = 80.0
@@ -152,6 +161,9 @@ final class FanControlCore: @unchecked Sendable {
     func isCurrent(_ token: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return token == generation }
 
     /// Direction-aware thermal safety check shared by `apply()`, `poll()`, and `evaluateCurveNow()`.
+    /// In 95..<105°C, requires valid live `actual` RPM on every channel and allows targets that either:
+    ///   (a) run at high cooling (>= 79.5% maxRPM) without slowing the current fan (> 200 RPM drop), OR
+    ///   (b) actively increase cooling above what macOS is currently spinning (`>= actual + 100 RPM`).
     static func evaluateThermalSafety(
         sample: FanThermalSample?,
         targets: [Int],
@@ -167,22 +179,19 @@ final class FanControlCore: @unchecked Sendable {
         if sample.peak < lowSpeedMaxSafeTempC {
             return .safe
         }
-        // In 95..<105°C: allow only high-cooling targets (>= 79.5% maxRPM AND never slowing a hot fan).
         guard targets.count == channels.count, !channels.isEmpty else {
             return .unsafeTemperature(peak: sample.peak, limit: lowSpeedMaxSafeTempC)
         }
-        let allHighCooling = zip(channels, targets).allSatisfy { ch, target in
-            guard ch.maximum > 0 else { return false }
-            let meetsRatio = Double(target) >= ch.maximum * highCoolingRatioThreshold
-            let notSlowerThanActual: Bool
-            if let actual = ch.actual, actual.isFinite {
-                notSlowerThanActual = Double(target) >= min(ch.maximum, actual) - 200
-            } else {
-                notSlowerThanActual = true
-            }
-            return meetsRatio && notSlowerThanActual
+        let allSafeCooling = zip(channels, targets).allSatisfy { ch, target in
+            guard ch.hasValidRange, let actual = ch.actual, actual.isFinite else { return false }
+            let clampedActual = min(ch.maximum, actual)
+            let highCoolingNotSlowing = Double(target) >= ch.maximum * highCoolingRatioThreshold
+                && Double(target) >= clampedActual - 200
+            let activelySpeedingUp = Double(target) >= ch.maximum * 0.65
+                && Double(target) >= clampedActual + 100
+            return highCoolingNotSlowing || activelySpeedingUp
         }
-        return allHighCooling ? .safe : .unsafeTemperature(peak: sample.peak, limit: lowSpeedMaxSafeTempC)
+        return allSafeCooling ? .safe : .unsafeTemperature(peak: sample.peak, limit: lowSpeedMaxSafeTempC)
     }
 
     /// Always attempt every fan, even if one restore fails. A successful command alone is insufficient.
@@ -220,14 +229,24 @@ final class FanControlCore: @unchecked Sendable {
             return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed
         }
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange), target.isValid else { return fail() }
+
+        // Read live hardware channels BEFORE resolving and validating targets so stale RPM snapshots
+        // never allow slowing down a fan that macOS has already accelerated.
+        let liveInitial = hardware.channels()
+        let activeChannels = (liveInitial.count == channels.count && liveInitial.allSatisfy(\.hasValidRange))
+            ? liveInitial
+            : channels
+
         let initialSample = hardware.temperature()
-        let targets = target.resolveTargets(for: channels, peakTempC: initialSample?.peak)
-        let initialVerdict = Self.evaluateThermalSafety(sample: initialSample, targets: targets, channels: channels)
+        guard let targets = target.resolveTargets(for: activeChannels, peakTempC: initialSample?.peak) else {
+            return fail()
+        }
+        let initialVerdict = Self.evaluateThermalSafety(sample: initialSample, targets: targets, channels: activeChannels)
         guard initialVerdict == .safe else { return fail(verdict: initialVerdict) }
 
-        for (channel, targetRPM) in zip(channels, targets) {
+        for (channel, targetRPM) in zip(activeChannels, targets) {
             guard isCurrent(token) else { _ = restore(fans: ids); return .superseded }
-            let stepVerdict = Self.evaluateThermalSafety(sample: hardware.temperature(), targets: targets, channels: channels)
+            let stepVerdict = Self.evaluateThermalSafety(sample: hardware.temperature(), targets: targets, channels: activeChannels)
             guard stepVerdict == .safe else { return fail(verdict: stepVerdict) }
             if case let .failure(reason) = hardware.setRPM(targetRPM, fan: channel.id) {
                 return fail(fan: channel.id, reason: reason)
@@ -237,14 +256,21 @@ final class FanControlCore: @unchecked Sendable {
         var unverifiedFan: Int?
         for attempt in 0..<attempts {
             guard isCurrent(token) else { _ = restore(fans: ids); return .superseded }
-            let verifyVerdict = Self.evaluateThermalSafety(sample: hardware.temperature(), targets: targets, channels: channels)
-            guard verifyVerdict == .safe else { return fail(verdict: verifyVerdict) }
             let actual = hardware.channels()
-            unverifiedFan = zip(channels, targets).first { channel, targetRPM in
+            let checkChannels = (actual.count == activeChannels.count && actual.allSatisfy(\.hasValidRange))
+                ? actual
+                : activeChannels
+            let verifyVerdict = Self.evaluateThermalSafety(sample: hardware.temperature(), targets: targets, channels: checkChannels)
+            guard verifyVerdict == .safe else { return fail(verdict: verifyVerdict) }
+            unverifiedFan = zip(activeChannels, targets).first { channel, targetRPM in
                 !actual.contains { $0.id == channel.id && $0.manual == true &&
                     $0.target.map { abs($0 - Double(targetRPM)) <= 5 } == true }
             }?.0.id
-            if unverifiedFan == nil { return .applied }
+            if unverifiedFan == nil {
+                var appliedMap: [Int: Int] = [:]
+                for (ch, rpm) in zip(activeChannels, targets) { appliedMap[ch.id] = rpm }
+                return .applied(targets: appliedMap)
+            }
             if attempt + 1 < attempts { pause() }
         }
         return fail(fan: unverifiedFan, reason: .verification)

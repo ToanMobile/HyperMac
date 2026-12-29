@@ -57,7 +57,7 @@ struct FanControlTests {
     @Test func scalesEveryFanAndVerifiesEachTarget() {
         let hw = MockFans()
         let core = FanControlCore(hardware: hw, attempts: 1, pause: {})
-        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied)
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied(targets: [0: 4800, 1: 5600]))
         #expect(hw.channels().map(\.target) == [4800, 5600])
         #expect(hw.channels().allSatisfy { $0.manual == true })
     }
@@ -106,23 +106,34 @@ struct FanControlTests {
         hw.replaceChannels([FanChannel(id: 0, minimum: 1200, maximum: 7199, actual: 4500, target: 0, manual: false)])
         hw.peak = 92
         let core = FanControlCore(hardware: hw, attempts: 1, pause: {})
-        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied)
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied(targets: [0: 5759]))
 
         hw.peak = 96
-        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied)
+        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .applied(targets: [0: 5759]))
         #expect(core.apply(ratio: 0.5, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
 
-        // 2. At 96°C, requesting 80% when macOS is ALREADY spinning at 6800 RPM (> target + 200) is blocked (never slows hot fan)
+        // 1b. At 96°C, dragging slider to 70% (5478 RPM) when macOS is at 4914/5349 RPM (max 7826) is ALLOWED (faster than actual! #329)
+        let m4 = MockFans(count: 2)
+        m4.replaceChannels([
+            FanChannel(id: 0, minimum: 2317, maximum: 7826, actual: 4914, target: 4914, manual: false),
+            FanChannel(id: 1, minimum: 2317, maximum: 7826, actual: 5349, target: 5349, manual: false),
+        ])
+        m4.peak = 96
+        let m4Core = FanControlCore(hardware: m4, attempts: 1, pause: {})
+        #expect(m4Core.apply(ratio: 0.7, channels: m4.channels(), token: m4Core.begin()) == .applied(targets: [0: 5478, 1: 5478]))
+
+        // 2. Stale 2000 RPM snapshot MUST NOT bypass live 6800 RPM check at 96°C (#335, #338)
+        let staleSnapshot = [FanChannel(id: 0, minimum: 1200, maximum: 7199, actual: 2000, target: 0, manual: false)]
         hw.changeTelemetry(actual: 6800)
-        #expect(core.apply(ratio: 0.8, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
-        #expect(core.apply(ratio: 1.0, channels: hw.channels(), token: core.begin()) == .applied)
+        #expect(core.apply(ratio: 0.8, channels: staleSnapshot, token: core.begin()) == .unsafeTemperature)
+        #expect(core.apply(ratio: 1.0, channels: staleSnapshot, token: core.begin()) == .applied(targets: [0: 7199]))
 
         // 3. >= 105°C blocks even 100%
         hw.peak = 105
         #expect(core.apply(ratio: 1.0, channels: hw.channels(), token: core.begin()) == .unsafeTemperature)
     }
 
-    @Test func sensorQuorumToleratesTwoGlitchesAndRejectsHotspotInflationOrGPUOutage() {
+    @Test func sensorQuorumToleratesTwoGlitchesAndRejectsHotspotInflationOverTempOrSubHalf() {
         // 18 sensors (10 CPU + 8 GPU): 2 missing CPU + 2 missing GPU still yields fresh peak
         #expect(FanSensorQuorum.evaluateSafetyPeak(
             cpuTotal: 10, cpuSamples: [80, 82, 85, 87, 88, 89.5, 84, 83],
@@ -134,6 +145,19 @@ struct FanControlTests {
             cpuTotal: 10, cpuSamples: [80, 82, 85, 87, 88, 89, 84],
             gpuTotal: 8, gpuSamples: [72, 73, 74, 75, 76, 79, 77, 78],
             hotspotSamples: [70, 71, 72, 73, 74]
+        ) == nil)
+        // 1 of 3 CPU sensors (33% < 50%) -> fail-closed nil (#349)
+        #expect(FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: 3, cpuSamples: [64],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: []
+        ) == nil)
+        // Over-temp reading (>= 120°C) -> fail-closed nil (#348)
+        #expect(FanSensorQuorum.evaluateSafetyPeak(
+            cpuTotal: 3, cpuSamples: [67, 64],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: [],
+            hasOverTempReading: true
         ) == nil)
         // Complete GPU outage -> fail-closed nil
         #expect(FanSensorQuorum.evaluateSafetyPeak(
@@ -326,10 +350,23 @@ struct FanControlTests {
         #expect(manager.isPolling) // background monitoring active while boost enabled
 
         // 2. Peak 92°C (> 90°C) triggers ThermalBoost with per-fan clamped absolute RPM ([6000, 7000])
+        //    and MUST NOT emit repeated writes on subsequent polls while unchanged (#332, #339)
         hw.peak = 92
         manager.poll()
         try await wait { manager.mode == .thermalBoost && !manager.isBusy }
         #expect(hw.channels().map(\.target) == [6000, 7000])
+        let writesAfterBoost = hw.events.filter { $0.hasPrefix("set/") }.count
+        manager.poll()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(hw.events.filter { $0.hasPrefix("set/") }.count == writesAfterBoost)
+
+        // 2b. Single 105°C spike returns to System, and recovering to 93°C re-engages Auto-Boost (#328)
+        hw.peak = 105
+        manager.poll()
+        try await wait { manager.mode == .system && !manager.isBusy }
+        hw.peak = 93
+        manager.poll()
+        try await wait { manager.mode == .thermalBoost && !manager.isBusy }
 
         // 3. Inside hysteresis band (88°C > 85°C) stays boosted; editing RPM to 5000 clamps per-fan to [5000, 5000]
         hw.peak = 88
@@ -338,16 +375,28 @@ struct FanControlTests {
         #expect(manager.mode == .thermalBoost)
         #expect(FanThermalBoostConfig.load(from: defaults).targetRPM == 5000)
 
+        // 3b. Rising to 96°C with 5000 RPM boost (< 80% of 7000) immediately enforces hot floor [5000, 5600] (#333, #340)
+        hw.peak = 96
+        manager.poll()
+        try await wait { !manager.isBusy && hw.channels().map(\.target) == [5000, 5600] }
+
         // 4. Cooling to <= 85°C automatically ramps back down to System
         hw.peak = 85
         manager.poll()
         try await wait { manager.mode == .system && !manager.isBusy }
         #expect(hw.channels().allSatisfy { $0.manual == false })
 
-        // 5. Clicking System during active boost at 92°C suppresses re-boost until cooled to <= 85°C
+        // 4b. Auto-Boost escalates even from Medium when peak > 90°C (#327)
+        manager.setThermalBoostTargetRPM(7000)
+        hw.peak = 70
+        manager.selectMedium()
+        try await wait { manager.mode == .medium && !manager.isBusy }
         hw.peak = 92
         manager.poll()
         try await wait { manager.mode == .thermalBoost && !manager.isBusy }
+        #expect(hw.channels().map(\.target) == [6000, 7000])
+
+        // 5. Clicking System during active boost at 92°C suppresses re-boost until cooled to <= 85°C
         manager.selectSystem()
         try await wait { manager.mode == .system && !manager.isBusy }
         manager.poll()
@@ -362,19 +411,52 @@ struct FanControlTests {
         manager.poll()
         try await wait { manager.mode == .thermalBoost && !manager.isBusy }
 
+        // 5b. Hardware reverting to manual=false syncs mode back to .system (#347)
+        var reverted = hw.channels()
+        for i in reverted.indices { reverted[i].manual = false }
+        hw.replaceChannels(reverted)
+        manager.poll()
+        try await wait { manager.mode == .system }
+
         // 6. Turning Auto-Boost toggle OFF releases active boost and stops idle polling
         manager.setThermalBoostEnabled(false)
         try await wait { manager.mode == .system && !manager.isBusy }
         #expect(!manager.isPolling)
 
-        // 7. Curve mode works cleanly at 92°C (default curve asks 100% at >= 86°C)
-        manager.curveProfile = .defaultProfile
-        hw.peak = 92
+        // 7. Curve mode works cleanly at 92°C AND handles jump from 78°C -> 96°C (#343),
+        //    and selecting Curve during manual debounce does NOT wedge isBusy (#334, #341)
+        hw.peak = 78
+        manager.setManual(rpm: 4000) // starts 0.35s debounce with isBusy = true
         manager.selectCurve()
-        try await wait { manager.mode == .curve && !manager.isBusy && hw.channels().map(\.target) == [6000, 7000] }
-        #expect(hw.channels().map(\.target) == [6000, 7000])
+        try await wait { manager.mode == .curve && !manager.isBusy }
+        hw.peak = 96
+        manager.poll()
+        try await wait { !manager.isBusy && manager.mode == .curve && hw.channels().map(\.target) == [6000, 7000] }
+
+        // 8. Missing F0Mx (NaN) during active override MUST NOT crash and restores System with missingSensor cause (#337 P0, #336)
+        hw.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: .nan, actual: 2000, target: 6000, manual: true),
+            FanChannel(id: 1, minimum: 1000, maximum: 7000, actual: 2000, target: 7000, manual: true),
+        ])
+        manager.poll()
+        try await wait { manager.mode == .system && manager.safetyTripped && manager.safetyTripCause == .missingSensor }
+        hw.replaceChannels(MockFans().channels())
         manager.selectSystem()
         try await wait { manager.mode == .system && !manager.isBusy }
+        #expect(manager.safetyTripCause == .missingSensor) // preserved through System click (#336, #352)
+
+        // 9. Transient F0Mx NaN in System mode MUST NOT stop background Auto-Boost polling (#346)
+        hw.peak = 70
+        manager.setThermalBoostEnabled(true)
+        try await wait { manager.isPolling }
+        hw.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: .nan, actual: 2000, target: 0, manual: false),
+            FanChannel(id: 1, minimum: 1000, maximum: 7000, actual: 2000, target: 0, manual: false),
+        ])
+        manager.poll()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(manager.isPolling)
+        manager.setThermalBoostEnabled(false)
     }
 
     @Test @MainActor func disablingBoostMidFlightCancelsWriteAndWriteFailureDoesNotRetryLoop() async throws {

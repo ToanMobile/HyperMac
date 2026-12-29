@@ -252,16 +252,16 @@ if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
             echo "❌ /Applications/HyperMac.app có CFBundleIdentifier='${EXISTING_ID}' (không phải com.opensource.hypermac) — hủy cài đặt." >&2
             exit 1
         fi
-        if [ "$SIGNED_WITH_IDENTITY" != "true" ] && [ "${HYPERMAC_ALLOW_ADHOC_INSTALL:-0}" != "1" ]; then
-            EXISTING_SIG="$(codesign -dv --verbose=4 /Applications/HyperMac.app 2>&1 || true)"
-            if grep -q "Authority=" <<< "$EXISTING_SIG"; then
-                echo "❌ /Applications/HyperMac.app đang dùng chứng chỉ ký hợp lệ nhưng bản build mới chỉ ký ad-hoc — hủy để không làm mất quyền TCC. (Đặt HYPERMAC_ALLOW_ADHOC_INSTALL=1 để ghi đè)." >&2
-                exit 1
-            fi
-        fi
     fi
 fi
 codesign --verify --deep --strict "${APP_DIR}"
+if [ "${HYPERMAC_ALLOW_ADHOC_INSTALL:-0}" != "1" ]; then
+    APP_SIG="$(codesign -dv --verbose=4 "${APP_DIR}" 2>&1 || true)"
+    if [ "$SIGNED_WITH_IDENTITY" != "true" ] || ! grep -qF "Authority=${SIGN_IDENTITY}" <<< "$APP_SIG"; then
+        echo "❌ Bản build mới chưa được ký bằng '${SIGN_IDENTITY}' — hủy cài đặt để không làm mất quyền TCC. (Đặt HYPERMAC_ALLOW_ADHOC_INSTALL=1 để ghi đè)." >&2
+        exit 1
+    fi
+fi
 
 list_running_bundle_paths() {
     local bundle_id="$1"

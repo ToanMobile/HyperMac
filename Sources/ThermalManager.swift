@@ -169,18 +169,20 @@ enum FanSensorQuorum {
         cpuSamples: [Double],
         gpuTotal: Int,
         gpuSamples: [Double],
-        hotspotSamples: [Double]
+        hotspotSamples: [Double],
+        hasOverTempReading: Bool = false
     ) -> Double? {
+        if hasOverTempReading { return nil }
         guard cpuTotal > 0, !cpuSamples.isEmpty else { return nil }
         let cpuMissing = max(0, cpuTotal - cpuSamples.count)
         let maxAllowedCPUMissing = min(2, max(0, cpuTotal - 1))
-        guard cpuMissing <= maxAllowedCPUMissing else { return nil }
+        guard cpuMissing <= maxAllowedCPUMissing, cpuSamples.count * 2 >= cpuTotal else { return nil }
 
         if gpuTotal > 0 {
             guard !gpuSamples.isEmpty else { return nil }
             let gpuMissing = max(0, gpuTotal - gpuSamples.count)
             let maxAllowedGPUMissing = min(2, max(0, gpuTotal - 1))
-            guard gpuMissing <= maxAllowedGPUMissing else { return nil }
+            guard gpuMissing <= maxAllowedGPUMissing, gpuSamples.count * 2 >= gpuTotal else { return nil }
         }
         return (cpuSamples + gpuSamples + hotspotSamples).max()
     }
@@ -359,6 +361,7 @@ private final class SMCTempReader {
         var freshHotSamples: [Double] = []
         var cpuTotal = 0
         var gpuTotal = 0
+        var hasOverTempReading = false
         let sp78Type = Self.fourCC("sp78")
 
         for k in keys ?? [] {
@@ -372,7 +375,12 @@ private final class SMCTempReader {
                 } else {
                     raw = Double(Float(bitPattern: Self.u32(v, 48)))
                 }
-                if raw >= 10.0 && raw < 120.0 { sample = raw }
+                if raw >= 10.0 && raw < 120.0 {
+                    sample = raw
+                } else if raw >= 120.0 && raw < 200.0 && (k.group == .cpu || k.group == .gpu) {
+                    // Real over-temperature reading must fail-closed rather than be treated as a glitch.
+                    hasOverTempReading = true
+                }
             }
             switch k.group {
             case .cpu:
@@ -407,7 +415,8 @@ private final class SMCTempReader {
             cpuSamples: freshCPUSamples,
             gpuTotal: gpuTotal,
             gpuSamples: freshGPUSamples,
-            hotspotSamples: freshHotSamples
+            hotspotSamples: freshHotSamples,
+            hasOverTempReading: hasOverTempReading
         ) {
             freshFanSafetyPeak = peak
             freshFanCPUAvg = freshCPUSamples.reduce(0, +) / Double(freshCPUSamples.count)

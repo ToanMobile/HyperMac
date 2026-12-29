@@ -415,8 +415,13 @@ struct PresenceLockIntegrationTests {
         #expect(manager.snapshot.state == .monitoring)
 
         // 3. Virtual Display turning ON while a camera absence check is in flight cancels lock synchronously
+        defer { slowCheck.resolveAbsent() }
         scheduler.fireLatest()
-        for _ in 0..<4 { await Task.yield() }
+        for _ in 0..<40 {
+            if slowCheck.isInFlight { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(slowCheck.isInFlight == true)
         manager.updateInhibitors(virtualDisplay: true)
         #expect(manager.isInhibitedByHyperMac == true)
         #expect(manager.snapshot.state == .pausedByUser)
@@ -791,6 +796,10 @@ struct PresenceLockIntegrationTests {
 private final class MockSlowAbsentChecker: PresenceChecking, @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<PresenceCheckOutcome, Never>?
+    var isInFlight: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return continuation != nil
+    }
     func currentPermissionStatus() -> CameraPermissionStatus { .authorized }
     func requestPermission() async -> Bool { true }
     func checkPresence() async -> PresenceCheckOutcome {
