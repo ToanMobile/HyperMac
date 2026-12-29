@@ -1,7 +1,7 @@
 {
-  "version": "2.0.6",
-  "name": "HyperMac v2.0.6",
-  "notes": "## HyperMac v2.0.6\n\n- Sửa lỗi chuyển quạt sang chế độ thủ công khi bộ điều khiển SMC phản hồi chậm hoặc bỏ qua lệnh đầu tiên. HyperMac xác nhận chế độ trước khi đặt tốc độ và trả các quạt về Hệ thống nếu không áp dụng được.\n- Thông báo lỗi cho biết quạt nào gặp sự cố và bước nào thất bại. Cập nhật helper từ mục Quạt giữ nguyên lựa chọn bảo vệ pin.\n- Sửa lỗi Safari có thể không hiện trong danh sách âm lượng từng ứng dụng khi âm thanh phát qua WebKit.\n\n**Nếu dùng điều khiển quạt**, vào **Phần cứng → Nhiệt độ & Cảm biến → Quạt**, bấm **Cài/cập nhật helper** và xác nhận quyền quản trị một lần để dùng helper v6. Nếu đang chạy ứng dụng điều khiển quạt khác, hãy trả quạt về tự động và thoát ứng dụng đó trước khi thử.\n\nBản sửa quạt đã qua kiểm thử mô phỏng, đang chờ xác nhận thực tế trên M1 Pro và M1 Max.\n\nBộ cài Universal 2 hỗ trợ Apple Silicon và Intel, macOS 14 trở lên. Chỉnh âm lượng từng ứng dụng cần macOS 14.2 trở lên. HyperMac miễn phí và phát hành theo GPLv3.\n",
-  "download_url": "https://github.com/mrgoose000000-gif/HyperMac/releases/download/v2.0.6/HyperMac.zip",
-  "html_url": "https://github.com/mrgoose000000-gif/HyperMac/releases/tag/v2.0.6"
+  "version": "2.0.7",
+  "name": "HyperMac v2.0.7",
+  "notes": "## HyperMac v2.0.7 (ToanMobile Fork)\n\n- Tích hợp bộ gõ Tiếng Việt Telex / Simple Telex / VNI dựa trên lõi VietTelex (`TelexCore`, MIT) với chế độ giữ từ tiếng Anh thông minh, sửa lỗi tự điền trình duyệt/Spotlight và phím tắt đổi nhanh `⌃⇧`.\n- Tích hợp tính năng Tự khóa màn hình theo Camera (`PresenceLock`) với khung giờ & thứ trong tuần (mặc định `T2–T6, 09:00–17:30`), tự di cư cấu hình từ bản PresenceLock độc lập và tự nhường quyền khi bật Chống sleep hoặc Màn hình ảo.\n",
+  "download_url": "https://github.com/ToanMobile/HyperMac/releases/download/v2.0.7/HyperMac.zip",
+  "html_url": "https://github.com/ToanMobile/HyperMac/releases/tag/v2.0.7"
 }

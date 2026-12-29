@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import CoreGraphics
 import ApplicationServices
 import Combine
@@ -26,6 +27,8 @@ public class PermissionsManager: ObservableObject {
     @Published public var hasAccessibility: Bool = false
     @Published public var hasScreenCapture: Bool = false
     @Published public var hasSMCHelper: Bool = false
+    @Published public var hasCamera: Bool = false
+    @Published public private(set) var needsCamera: Bool = false
 
     @Published public var isExpanded: Bool = false
     @Published public var isProbing: Bool = false
@@ -35,13 +38,24 @@ public class PermissionsManager: ObservableObject {
     private var isPopoverVisible = false
     private var activeObserver: NSObjectProtocol?
 
+    /// Testable providers for camera hardware & authorization checks.
+    public var cameraHardwareProvider: () -> Bool = {
+        AVCaptureDevice.default(for: .video) != nil
+    }
+    public var cameraAuthorizedProvider: () -> Bool = {
+        AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+    }
+    public var presenceLockEnabledProvider: @MainActor () -> Bool = {
+        PresenceLockManager.shared.isFeatureEnabled
+    }
+
     /// Chỉ yêu cầu SMC Helper khi phần cứng thực sự hỗ trợ khóa sạc pin hoặc có quạt điều khiển được.
     public var needsSMCHelper: Bool {
         (BatteryManager.shared.hasBattery && BatteryManager.shared.chargeLimitSupported) || FanManager.shared.fanCount > 0
     }
 
     public var allGranted: Bool {
-        hasAccessibility && hasScreenCapture && (!needsSMCHelper || hasSMCHelper)
+        hasAccessibility && hasScreenCapture && (!needsSMCHelper || hasSMCHelper) && (!needsCamera || hasCamera)
     }
 
     public var requiredGranted: Bool {
@@ -53,6 +67,7 @@ public class PermissionsManager: ObservableObject {
         if !hasAccessibility { count += 1 }
         if !hasScreenCapture { count += 1 }
         if needsSMCHelper && !hasSMCHelper { count += 1 }
+        if needsCamera && !hasCamera { count += 1 }
         return count
     }
 
@@ -123,6 +138,16 @@ public class PermissionsManager: ObservableObject {
             self.hasSMCHelper = smcInstalled
         }
 
+        // 4. Camera (Tự khóa màn hình theo Camera — chỉ yêu cầu khi tính năng bật và máy có camera)
+        let cameraNeeded = presenceLockEnabledProvider() && cameraHardwareProvider()
+        if self.needsCamera != cameraNeeded {
+            self.needsCamera = cameraNeeded
+        }
+        let cameraGranted = cameraAuthorizedProvider()
+        if self.hasCamera != cameraGranted {
+            self.hasCamera = cameraGranted
+        }
+
         // Auto-collapse when user has granted all required permissions for the first time
         if isFirstCheck {
             isFirstCheck = false
@@ -165,6 +190,22 @@ public class PermissionsManager: ObservableObject {
     public func installSMCHelper() {
         BatteryManager.shared.installHelper { [weak self] success in
             self?.refreshStatus()
+        }
+    }
+
+    public func openCameraSettings() {
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        if authStatus == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshStatus()
+                    PresenceLockManager.shared.setPopoverVisible(true)
+                }
+            }
+            return
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
         }
     }
 

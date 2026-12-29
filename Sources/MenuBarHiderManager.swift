@@ -91,6 +91,7 @@ public final class MenuBarHiderManager: NSObject, ObservableObject, NSWindowDele
             .clipShape(RoundedRectangle(cornerRadius: Rad.md)))
         panel = window
         isExpanded = true
+        VietnameseTelexTapBridge.shared.clearContext()
         if refreshItems { searchText = "" }
         window.makeKeyAndOrderFront(nil)
         if refreshItems { refresh() }
@@ -102,6 +103,7 @@ public final class MenuBarHiderManager: NSObject, ObservableObject, NSWindowDele
         scanGeneration += 1
         isLoading = false
         isExpanded = false
+        VietnameseTelexTapBridge.shared.clearContext()
         let window = panel
         panel = nil
         window?.delegate = nil

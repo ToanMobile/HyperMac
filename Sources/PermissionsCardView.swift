@@ -126,7 +126,7 @@ public struct PermissionsCardView: View {
                         icon: "hand.raised.fill",
                         iconColor: .secondary,
                         isGranted: permissionsManager.hasAccessibility,
-                        reason: tr("Cần thiết để nhận diện phím tắt chia cửa sổ (Rectangle), F1/F2 chỉnh sáng màn ngoài, chuyển tab AltTab và Cắt/Dán tệp Finder (⌘X ➔ ⌘V).", "Essential for window snapping (Rectangle), F1/F2 external brightness, AltTab switcher, and Finder Cut & Paste (⌘X ➔ ⌘V)."),
+                        reason: tr("Cần thiết để nhận diện phím tắt chia cửa sổ (Rectangle), F1/F2 chỉnh sáng màn ngoài, chuyển tab AltTab, Cắt/Dán tệp Finder (⌘X ➔ ⌘V) và bộ gõ Tiếng Việt (Telex).", "Essential for window snapping (Rectangle), F1/F2 external brightness, AltTab switcher, Finder Cut & Paste (⌘X ➔ ⌘V), and Vietnamese Telex input."),
                         actionTitle: tr("Cấp quyền ngay", "Grant Now"),
                         action: {
                             permissionsManager.openAccessibilitySettings()
@@ -186,6 +186,23 @@ public struct PermissionsCardView: View {
                             actionTitle: helperActionTitle,
                             action: {
                                 permissionsManager.installSMCHelper()
+                            }
+                        )
+                    }
+
+                    // 4. Camera (Tự khóa màn hình theo Camera — chỉ hiện khi đang bật và máy có camera)
+                    if permissionsManager.needsCamera {
+                        permissionRow(
+                            title: tr("4. Quyền Camera (Tự khóa màn hình)", "4. Camera Permission (Auto-Lock)"),
+                            tag: tr("TỰ KHÓA", "PRESENCE"),
+                            tagColor: .secondary,
+                            icon: "camera.fill",
+                            iconColor: .secondary,
+                            isGranted: permissionsManager.hasCamera,
+                            reason: tr("Chỉ bật camera chớp nhoáng khi bàn phím và chuột đứng yên đủ thời gian bạn cấu hình để kiểm tra bạn còn ngồi trước máy hay đã rời đi.", "Briefly checks the camera only after keyboard and mouse stay idle to auto-lock when you step away."),
+                            actionTitle: tr("Cấp quyền Camera", "Grant Camera"),
+                            action: {
+                                permissionsManager.openCameraSettings()
                             }
                         )
                     }

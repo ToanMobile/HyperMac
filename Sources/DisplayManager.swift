@@ -164,6 +164,7 @@ public class DisplayManager: ObservableObject {
         if trusted && KeyInterceptor.shared.currentTap == nil {
             KeyInterceptor.shared.start()
         }
+        VietnameseTelexManager.shared.refreshStatus()
         syncAccessibilityPolling()
     }
 

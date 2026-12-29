@@ -67,7 +67,52 @@ struct VersionManifest: Decodable {
 public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
     public static let shared = UpdateManager()
 
-    public static let currentVersion: String = "2.0.6"
+    public nonisolated static let currentVersion: String = "2.0.7"
+    public nonisolated static let forkRepoPath: String = "ToanMobile/HyperMac"
+    public nonisolated static let forkReleasesURL = URL(string: "https://github.com/ToanMobile/HyperMac/releases")!
+    public nonisolated static let forkReleasesAPIURL = URL(string: "https://api.github.com/repos/ToanMobile/HyperMac/releases/latest")!
+    public nonisolated static let forkManifestURL = URL(string: "https://raw.githubusercontent.com/ToanMobile/HyperMac/main/version.json")!
+
+    /// Validates that an update download or release page URL strictly belongs to this fork
+    /// (`github.com/ToanMobile/HyperMac` or `objects.githubusercontent.com` is NOT trusted directly
+    /// for manifest URLs; manifest URLs must point to `https://github.com/ToanMobile/HyperMac/...`)
+    /// so syncing upstream `version.json` can never overwrite custom fork features.
+    public nonisolated static func validatedForkURL(_ rawString: String?) -> URL? {
+        guard let rawString,
+              let url = URL(string: rawString),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              host == "github.com" else {
+            return nil
+        }
+        let path = url.path.lowercased()
+        let requiredPrefix = "/\(forkRepoPath.lowercased())/"
+        guard path.hasPrefix(requiredPrefix) else {
+            return nil
+        }
+        return url
+    }
+
+    /// Validates a decoded `VersionManifest`: if it specifies any `downloadUrl` or `htmlUrl`
+    /// that does not belong to `ToanMobile/HyperMac`, returns `nil` so the upstream manifest
+    /// is ignored completely instead of triggering a broken update modal.
+    internal nonisolated static func validatedManifestURLs(from manifest: VersionManifest) -> (downloadUrl: URL?, htmlUrl: URL)? {
+        let dlUrl: URL?
+        if let rawDL = manifest.downloadUrl, !rawDL.isEmpty {
+            guard let validDL = validatedForkURL(rawDL) else { return nil }
+            dlUrl = validDL
+        } else {
+            dlUrl = nil
+        }
+        let pageUrl: URL
+        if let rawHTML = manifest.htmlUrl, !rawHTML.isEmpty {
+            guard let validHTML = validatedForkURL(rawHTML) else { return nil }
+            pageUrl = validHTML
+        } else {
+            pageUrl = forkReleasesURL
+        }
+        return (dlUrl, pageUrl)
+    }
 
     @Published public var state: UpdateState = .idle
     @Published public var downloadProgress: Double = 0.0
@@ -146,8 +191,8 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
             // Kết quả "đã mới nhất" từ GitHub API, dùng dự phòng nếu manifest lỗi.
             var apiUpToDate: (ver: String, notes: String, dl: URL?, html: URL?)? = nil
 
-            // Attempt 1: Standard GitHub Releases API
-            let releaseUrl = URL(string: "https://api.github.com/repos/mrgoose000000-gif/HyperMac/releases/latest")!
+            // Attempt 1: Standard GitHub Releases API (fork repo only)
+            let releaseUrl = Self.forkReleasesAPIURL
             var request = URLRequest(url: releaseUrl)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("HyperMac-App", forHTTPHeaderField: "User-Agent")
@@ -163,7 +208,7 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
                         let tagVer = release.tagName
                         let notes = release.body ?? release.name ?? "Bản cập nhật mới dành cho HyperMac."
-                        let releasePage = URL(string: release.htmlUrl)
+                        let releasePage = Self.validatedForkURL(release.htmlUrl) ?? Self.forkReleasesURL
 
                         // Find zip asset specifically (.zip only, reject .dmg or disk image)
                         let zipAsset = release.assets.first(where: {
@@ -171,7 +216,7 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         }) ?? release.assets.first(where: {
                             $0.name.lowercased().contains("hypermac") && !$0.name.lowercased().hasSuffix(".dmg")
                         })
-                        let dlUrl = zipAsset.flatMap { URL(string: $0.browserDownloadUrl) }
+                        let dlUrl = zipAsset.flatMap { Self.validatedForkURL($0.browserDownloadUrl) }
 
                         if Self.isVersion(tagVer, greaterThan: Self.currentVersion) {
                             self.handleDiscoveredVersion(
@@ -193,8 +238,8 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 appLog("⚠️ GitHub API check failed: \(error.localizedDescription), trying raw fallback...")
             }
 
-            // Attempt 2: Fast raw manifest fallback (raw.githubusercontent.com - no rate limits)
-            let manifestUrl = URL(string: "https://raw.githubusercontent.com/mrgoose000000-gif/HyperMac/main/version.json")!
+            // Attempt 2: Fast raw manifest fallback (fork repo only; rejects upstream URLs)
+            let manifestUrl = Self.forkManifestURL
             var manifestReq = URLRequest(url: manifestUrl)
             manifestReq.cachePolicy = .reloadIgnoringLocalCacheData
             manifestReq.timeoutInterval = 8.0
@@ -207,18 +252,20 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         let decoder = JSONDecoder()
                         let manifest = try decoder.decode(VersionManifest.self, from: mData)
 
-                        let dlUrl = manifest.downloadUrl.flatMap { URL(string: $0) }
-                        let pageUrl = manifest.htmlUrl.flatMap { URL(string: $0) } ?? URL(string: "https://github.com/mrgoose000000-gif/HyperMac/releases")
-                        let notes = manifest.notes ?? manifest.name ?? "Bản cập nhật mới dành cho HyperMac."
+                        if let validURLs = Self.validatedManifestURLs(from: manifest) {
+                            let notes = manifest.notes ?? manifest.name ?? "Bản cập nhật mới dành cho HyperMac."
 
-                        self.handleDiscoveredVersion(
-                            latestVer: manifest.version,
-                            notes: notes,
-                            downloadUrl: dlUrl,
-                            htmlUrl: pageUrl,
-                            silent: silent
-                        )
-                        return
+                            self.handleDiscoveredVersion(
+                                latestVer: manifest.version,
+                                notes: notes,
+                                downloadUrl: validURLs.downloadUrl,
+                                htmlUrl: validURLs.htmlUrl,
+                                silent: silent
+                            )
+                            return
+                        } else {
+                            appLog("⚠️ UpdateManager: Ignoring manifest whose URLs do not belong to \(Self.forkRepoPath)")
+                        }
                     }
                 }
             } catch {
@@ -290,7 +337,7 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
         if Self.updatesDisabled { return }
         guard let url = downloadUrl else {
             // If no direct binary asset attached, open GitHub release page
-            if let html = htmlUrl ?? URL(string: "https://github.com/mrgoose000000-gif/HyperMac/releases") {
+            if let html = htmlUrl ?? Self.forkReleasesURL as URL? {
                 NSWorkspace.shared.open(html)
             }
             return
@@ -326,9 +373,8 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     public func openReleasePage() {
-        if let url = htmlUrl ?? URL(string: "https://github.com/mrgoose000000-gif/HyperMac/releases") {
-            NSWorkspace.shared.open(url)
-        }
+        let url = htmlUrl ?? Self.forkReleasesURL
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - URLSessionDownloadDelegate

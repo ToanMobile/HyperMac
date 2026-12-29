@@ -401,6 +401,7 @@ public class ScreenshotManager: ObservableObject {
         isSpaceHeld = false
         gIsSpacePressed = false
         gIsScreenshotEditingText = false
+        VietnameseTelexTapBridge.shared.clearContext()
     }
 
     /// Filter the frozen image once per capture, off the main thread. Both preview and export use it.

@@ -13,18 +13,24 @@ let package = Package(
             path: "Sources/VirtualDisplayBridge",
             publicHeadersPath: "include"
         ),
+        .target(
+            name: "TelexCore",
+            path: "Sources/TelexCore"
+        ),
         .executableTarget(
             name: "HyperMac",
-            dependencies: ["VirtualDisplayBridge"],
+            dependencies: ["VirtualDisplayBridge", "TelexCore"],
             path: "Sources",
-            exclude: ["VirtualDisplayBridge"],
+            exclude: ["VirtualDisplayBridge", "TelexCore"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Vision"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
             ]
         ),
-        .testTarget(name: "ScreenshotAnnotationTests", dependencies: ["HyperMac"], path: "Tests/ScreenshotAnnotationTests")
+        .testTarget(name: "ScreenshotAnnotationTests", dependencies: ["HyperMac"], path: "Tests/ScreenshotAnnotationTests"),
+        .testTarget(name: "PresenceAndTelexTests", dependencies: ["HyperMac", "TelexCore"], path: "Tests/PresenceAndTelexTests")
     ]
 )

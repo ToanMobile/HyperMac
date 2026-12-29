@@ -1097,6 +1097,12 @@ struct ShortcutsTabView: View {
                 .padding(10)
                 .cardBackground()
 
+                // Vietnamese Telex Input Card (VietTelex Core)
+                VietnameseTelexCardView()
+
+                // PresenceLock Camera Auto-Lock Card
+                PresenceLockCardView()
+
                 // Caffeinate (Anti-Sleep) Control Card
                 CaffeinateCardView(caffeinateManager: caffeinateManager)
 

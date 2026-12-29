@@ -20,15 +20,18 @@ private var chordTriggerTime: TimeInterval = 0
 /// Posts a synthetic mouseUp event for the button whose mouseDown already leaked to the active app
 /// milliseconds before the second button completed the chord. This prevents the active app/window
 /// from remaining stuck in a dragging/selecting state after Mission Control opens.
+/// Marker tagged on HyperMac-synthesized events (Finder ⌘C/⌥⌘V, MouseChord synthetic mouseUp)
+/// so the tap bypasses ONLY those exact events without ever suppressing real user keys or tapDisabled notices.
+public let kHyperMacSyntheticEventMarker: Int64 = 0x484D5359 // "HMSY"
+
 private func postSyntheticMouseUp(button: CGMouseButton, location: CGPoint) {
     let mouseType: CGEventType = (button == .left) ? .leftMouseUp : .rightMouseUp
     let src = CGEventSource(stateID: .combinedSessionState)
     guard let upEvent = CGEvent(mouseEventSource: src, mouseType: mouseType, mouseCursorPosition: location, mouseButton: button) else {
         return
     }
-    gIsSynthesizingEvent = true
+    upEvent.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
     upEvent.post(tap: .cgSessionEventTap)
-    gIsSynthesizingEvent = false
 }
 
 // Fast lock-free flags for eventTapCallback
@@ -136,20 +139,16 @@ private func triggerMissionControl() {
 // passUnretained. passRetained adds an extra retain that is never balanced, so
 // every key/mouse event (plus its HIDEvent) leaks and memory grows forever.
 
-private func eventTapCallback(
+internal func eventTapCallback(
     proxy: CGEventTapProxy,
     type: CGEventType,
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    // 0. Synthetic event bypass: allow HyperMac-synthesized events (e.g. Cmd+C, Opt+Cmd+V) to pass through without interception
-    if gIsSynthesizingEvent {
-        return Unmanaged.passUnretained(event)
-    }
-
-    // 1. Safety handler for system tap disable
+    // 1. Safety handler for system tap disable FIRST (must never be masked by synthetic bypass!)
     if type == .tapDisabledByUserInput {
         // User revoked permission in System Settings -> STOP cleanly! Do NOT fight WindowServer!
+        VietnameseTelexTapBridge.shared.forget()
         appLog("⚠️ EventTap was disabled by user/system in Accessibility settings. Stopping.")
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -160,17 +159,35 @@ private func eventTapCallback(
     }
 
     if type == .tapDisabledByTimeout {
-        // Timeout from macOS -> Re-enable safely
+        // Timeout from macOS -> Re-enable safely and clear stale Telex/remapper state
         clipboardKeyRemapper.reset()
+        VietnameseTelexTapBridge.shared.forget()
         if let tap = gCurrentTap {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
         return Unmanaged.passUnretained(event)
     }
 
+    // 0. Per-event synthetic bypass: allow HyperMac & VietnameseTelex synthesized events through untouched.
+    let userData = event.getIntegerValueField(.eventSourceUserData)
+    if gIsSynthesizingEvent
+        || userData == kHyperMacSyntheticEventMarker
+        || userData == VietnameseTelexTapBridge.syntheticEventMarker {
+        return Unmanaged.passUnretained(event)
+    }
+
+    // Cancel any armed ⌃⇧ modifier tap on EVERY non-synthetic keyDown and mouseDown BEFORE
+    // shortcut/chord/recording/overlay branches so e.g. ⌃⇧K or ⌃⇧-click never toggles V/E.
+    if type == .keyDown {
+        VietnameseTelexTapBridge.shared.cancelModifierTap()
+    } else if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+        VietnameseTelexTapBridge.shared.handleMouseDown()
+    }
+
     // Recording owns keyboard events before any global shortcuts or HUD navigation.
     if gIsRecordingShortcut {
         clipboardKeyRemapper.reset()
+        VietnameseTelexTapBridge.shared.clearContext()
         if type == .keyDown {
             let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
@@ -182,12 +199,25 @@ private func eventTapCallback(
     }
 
     // Translate before local handlers so the extra bindings behave like the usual ⌘C / ⌘V.
-    clipboardKeyRemapper.remap(event, type: type, using: gShortcutConfiguration)
+    if clipboardKeyRemapper.remap(event, type: type, using: gShortcutConfiguration) {
+        VietnameseTelexTapBridge.shared.clearContext()
+    }
 
-    // Let the native text editor receive typing, Space, IME, clipboard and undo keys.
-    // Escape/Return are handled by the editor; mouse events still follow the normal tap path.
+    // Let the native screenshot text editor receive typing, Space, Vietnamese Telex, clipboard and undo keys.
+    // Escape passes straight through to cancel editing; mouse events still follow the normal tap path.
     if gIsScreenshotActive && gIsScreenshotEditingText &&
         (type == .keyDown || type == .keyUp || type == .flagsChanged) {
+        if type == .flagsChanged {
+            VietnameseTelexTapBridge.shared.handleFlagsChanged(flags: event.flags)
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown {
+            return VietnameseTelexTapBridge.shared.handleKeyDown(
+                proxy: proxy,
+                event: event,
+                allowEscapePassThroughOnly: true
+            )
+        }
         return Unmanaged.passUnretained(event)
     }
 
@@ -196,6 +226,9 @@ private func eventTapCallback(
         if !flags.contains(.maskControl) || !flags.contains(.maskAlternate) {
             gLastSnapArrowKey = 0
             gLastSnapArrowTime = 0
+        }
+        if !gIsAltTabVisible {
+            VietnameseTelexTapBridge.shared.handleFlagsChanged(flags: flags)
         }
     }
 
@@ -297,6 +330,7 @@ private func eventTapCallback(
     // One shared, exact-match registry drives all configurable global shortcuts.
     if type == .keyDown && !gIsScreenshotActive,
        let match = configuredShortcutMatch(UInt16(event.getIntegerValueField(.keyboardEventKeycode)), flags: event.flags) {
+        VietnameseTelexTapBridge.shared.clearContext()
         if match.action == .switchWindows {
             gActiveModifierMask = match.binding.holdFlags
             gIsAltTabVisible = true
@@ -600,11 +634,13 @@ private func eventTapCallback(
             // Command + Up/Down (⌘↑ / ⌘↓) -> Reorder selected pinned item
             if hasCommand && !hasControl && !hasOption && !hasShift {
                 if keycode == 126 { // Up Arrow (⌘↑)
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.moveSelectedPinned(direction: .up)
                     }
                     return nil
                 } else if keycode == 125 { // Down Arrow (⌘↓)
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.moveSelectedPinned(direction: .down)
                     }
@@ -616,37 +652,44 @@ private func eventTapCallback(
             if !hasCommand && !hasControl {
                 if keycode == 53 { // Esc -> Close HUD
                     gIsClipboardHUDVisible = false
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.hideHUD()
                     }
                     return nil
                 } else if keycode == 126 { // Up Arrow -> previous clip
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.selectPrevious()
                     }
                     return nil
                 } else if keycode == 125 { // Down Arrow -> next clip
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.selectNext()
                     }
                     return nil
                 } else if keycode == 36 || keycode == 76 { // Return / Numpad Enter -> paste selection
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.pasteSelectedItem()
                     }
                     return nil
                 } else if hasOption && keycode == 35 { // ⌥P -> pin / unpin selection
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.togglePinSelected()
                     }
                     return nil
                 } else if hasOption && (keycode == 51 || keycode == 117) { // ⌥⌫ -> delete selection
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.deleteSelectedItem()
                     }
                     return nil
                 } else if !hasOption && !flags.contains(.maskShift) && gIsClipboardSearchEmpty,
                           let index = clipboardQuickPasteIndex(for: keycode) { // 1...9 -> instant paste
+                    VietnameseTelexTapBridge.shared.clearContext()
                     DispatchQueue.main.async {
                         ClipboardManager.shared.pasteItemAt(index: index)
                     }
@@ -655,6 +698,9 @@ private func eventTapCallback(
             }
         }
 
+        // Vietnamese Telex IME: runs on any keyDown not consumed by HyperMac shortcuts/overlays
+        // (including regular typing inside Clipboard HUD's search bar).
+        return VietnameseTelexTapBridge.shared.handleKeyDown(proxy: proxy, event: event)
     }
 
     return Unmanaged.passUnretained(event)
@@ -683,6 +729,7 @@ public class KeyInterceptor {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    public var onTapStateChange: (() -> Void)?
 
     public var currentTap: CFMachPort? {
         return eventTap
@@ -716,7 +763,8 @@ public class KeyInterceptor {
                                 (UInt64(1) << UInt64(CGEventType.leftMouseDragged.rawValue)) |
                                 (UInt64(1) << UInt64(CGEventType.rightMouseDown.rawValue)) |
                                 (UInt64(1) << UInt64(CGEventType.rightMouseUp.rawValue)) |
-                                (UInt64(1) << UInt64(CGEventType.rightMouseDragged.rawValue))
+                                (UInt64(1) << UInt64(CGEventType.rightMouseDragged.rawValue)) |
+                                (UInt64(1) << UInt64(CGEventType.otherMouseDown.rawValue))
         let mask: UInt64 = keyMask | mouseMask
 
         // EXCLUSIVELY use .cgSessionEventTap for user-session safety!
@@ -746,10 +794,12 @@ public class KeyInterceptor {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: validTap, enable: true)
         appLog("✅ KeyInterceptor: Active on Session level (Safe, no deadlocks).")
+        onTapStateChange?()
     }
 
     public func stop() {
         clipboardKeyRemapper.reset()
+        VietnameseTelexTapBridge.shared.forget()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             if let source = runLoopSource {
@@ -759,6 +809,7 @@ public class KeyInterceptor {
             self.runLoopSource = nil
             gCurrentTap = nil
             appLog("⏹ KeyInterceptor stopped.")
+            onTapStateChange?()
         }
     }
 }

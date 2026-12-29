@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AppKit
+import Darwin
 
 private func displayReconfigCallback(
     display: CGDirectDisplayID,
@@ -28,10 +29,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var mainMenuBarButton: NSStatusBarButton? { statusItem?.button }
     private var popover: NSPopover!
     private var previewWindow: NSWindow?
+    private var sigtermSource: DispatchSourceSignal?
+
+    private func installGracefulSIGTERMHandler() {
+        guard sigtermSource == nil else { return }
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
+            appLog("🛑 Received SIGTERM — terminating gracefully via NSApp.terminate...")
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        sigtermSource = source
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu bar only app (no Dock icon)
         NSApp.setActivationPolicy(.accessory)
+        installGracefulSIGTERMHandler()
 
         #if DEBUG
         // UI preview window (chỉ tồn tại trong bản DEBUG, tuyệt đối không biên dịch vào bản Release)
@@ -61,20 +76,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.target = self
         }
 
-        // Menu Bar Live Telemetry (Nhiệt độ + % CPU / RAM / GPU)
+        // Menu Bar Live Telemetry (Nhiệt độ + % CPU / RAM / GPU + Bộ gõ V/E)
         ThermalManager.shared.onMenuBarUpdate = { [weak self] _ in
             self?.refreshMenuBarStatusItem()
         }
         SystemMonitorManager.shared.onStatsUpdate = { [weak self] in
             self?.refreshMenuBarStatusItem()
         }
+        VietnameseTelexManager.shared.onMenuBarUpdate = { [weak self] in
+            self?.refreshMenuBarStatusItem()
+        }
+        KeyInterceptor.shared.onTapStateChange = {
+            VietnameseTelexManager.shared.refreshStatus()
+        }
         refreshMenuBarStatusItem()
 
         // Tự khôi phục quyền Accessibility nếu vừa update làm mất quyền
         AccessibilityRecovery.handleLaunch()
 
-        // Start Global Key Interceptor (F1/F2, AltTab, Snapping, Clipboard)
+        // Start Global Key Interceptor (F1/F2, AltTab, Snapping, Clipboard, Vietnamese Telex)
         KeyInterceptor.shared.start()
+
+        // Start Vietnamese Telex IME & PresenceLock Camera Auto-Lock
+        VietnameseTelexManager.shared.start()
+        PresenceLockManager.shared.startIfEnabled()
 
         // Eagerly initialize Managers
         _ = ClipboardManager.shared
@@ -101,6 +126,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PresenceLockManager.shared.stopSync()
+        VietnameseTelexManager.shared.stop()
         AppAudioMixerManager.shared.teardownAllTapsSync()
         ClipboardManager.shared.flushPendingWritesSync()
         MenuBarHiderManager.shared.closeDrawer()
@@ -154,18 +181,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let waitSec = Double(ProcessInfo.processInfo.environment["HYPERMAC_PREVIEW_WAIT"] ?? "") ?? 0.25
 
-        let view = MainView(displayManager: DisplayManager.shared)
-            .frame(width: 380, height: 570)
+        let previewCard = ProcessInfo.processInfo.environment["HYPERMAC_PREVIEW_CARD"]
+        if previewCard == "telex" {
+            VietnameseTelexManager.shared.isExpanded = true
+        } else if previewCard == "presence" {
+            PresenceLockManager.shared.isExpanded = true
+        }
+
+        let previewHeight: CGFloat = (previewCard == "telex" || previewCard == "presence") ? 640 : 570
+        let rootView: AnyView
+        if previewCard == "telex" {
+            rootView = AnyView(
+                VietnameseTelexCardView()
+                    .padding(12)
+                    .frame(width: 380, alignment: .top)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+        } else if previewCard == "presence" {
+            rootView = AnyView(
+                PresenceLockCardView()
+                    .padding(12)
+                    .frame(width: 380, alignment: .top)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+        } else {
+            rootView = AnyView(
+                MainView(displayManager: DisplayManager.shared)
+                    .frame(width: 380, height: 570)
+            )
+        }
 
         if let out = ProcessInfo.processInfo.environment["HYPERMAC_PREVIEW_OUT"], !out.isEmpty {
+            let hosting = NSHostingView(rootView: rootView)
+            let targetHeight: CGFloat = (previewCard == "telex" || previewCard == "presence")
+                ? max(320, hosting.fittingSize.height)
+                : 600
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: 600),
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: targetHeight),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
             )
-            let hosting = NSHostingView(rootView: view)
-            hosting.frame = NSRect(x: 0, y: 0, width: 380, height: 600)
+            hosting.frame = NSRect(x: 0, y: 0, width: 380, height: targetHeight)
             window.contentView = hosting
             window.layoutIfNeeded()
 
@@ -182,13 +239,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 570),
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: previewHeight),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         window.title = "HyperMac UI Preview"
-        window.contentView = NSHostingView(rootView: view)
+        window.contentView = NSHostingView(rootView: rootView)
         window.center()
         window.makeKeyAndOrderFront(nil)
         previewWindow = window
@@ -202,6 +259,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var parts: [String] = []
         var templateParts: [String] = []
 
+        if let telexBadge = VietnameseTelexManager.shared.menuBarBadge {
+            parts.append(telexBadge)
+            templateParts.append("V")
+        }
         if let tempText = ThermalManager.shared.menuBarDisplayText {
             parts.append(tempText)
             templateParts.append("99°C")
@@ -260,6 +321,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ThermalManager.shared.setPopoverVisible(true)
         FanManager.shared.setPopoverVisible(true)
         AppAudioMixerManager.shared.setPopoverVisible(true)
+        VietnameseTelexManager.shared.setPopoverVisible(true)
+        PresenceLockManager.shared.setPopoverVisible(true)
         DisplayManager.shared.checkAccessibility()
     }
 
@@ -270,6 +333,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ThermalManager.shared.setPopoverVisible(false)
         FanManager.shared.setPopoverVisible(false)
         AppAudioMixerManager.shared.setPopoverVisible(false)
+        VietnameseTelexManager.shared.setPopoverVisible(false)
+        PresenceLockManager.shared.setPopoverVisible(false)
     }
 }
 

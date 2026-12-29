@@ -279,38 +279,32 @@ public class FinderCutPasteManager: ObservableObject {
     // MARK: - Keystroke Synthesis
 
     private func synthesizeCmdC() {
-        gIsSynthesizingEvent = true
         let src = CGEventSource(stateID: .combinedSessionState)
 
         if let down = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: true) { // 8 is C
             down.flags = .maskCommand
+            down.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
             down.post(tap: .cgSessionEventTap)
         }
         if let up = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: false) {
             up.flags = .maskCommand
+            up.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
             up.post(tap: .cgSessionEventTap)
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            gIsSynthesizingEvent = false
         }
     }
 
     private func synthesizeOptCmdV() {
-        gIsSynthesizingEvent = true
         let src = CGEventSource(stateID: .combinedSessionState)
 
         if let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true) { // 9 is V
             down.flags = [.maskCommand, .maskAlternate]
+            down.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
             down.post(tap: .cgSessionEventTap)
         }
         if let up = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false) {
             up.flags = [.maskCommand, .maskAlternate]
+            up.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
             up.post(tap: .cgSessionEventTap)
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            gIsSynthesizingEvent = false
         }
     }
 

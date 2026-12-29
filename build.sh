@@ -7,12 +7,30 @@ echo "║          HyperMac — Build Script         ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
-# ── Step 0: Terminate existing instances ──
+graceful_quit_app() {
+    local proc_name="$1"
+    local bundle_id="$2"
+    if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
+        return 0
+    fi
+    osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit" 2>/dev/null || true
+    pkill -TERM -x "$proc_name" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    pkill -9 -x "$proc_name" 2>/dev/null || true
+    sleep 0.2
+}
+
+# ── Step 0: Terminate existing instances gracefully ──
 if [ "$CI" != "true" ] && [ "$1" != "--no-run" ]; then
-    echo "🛑 Stopping any running instances..."
-    pkill -9 HyperMac 2>/dev/null || true
+    echo "🛑 Stopping any running instances gracefully..."
+    graceful_quit_app "HyperMac" "com.opensource.hypermac"
+    graceful_quit_app "PresenceLock" "com.local.PresenceLock"
     pkill -9 DisplayControl 2>/dev/null || true
-    sleep 0.5
 fi
 
 # ── Step 1: Build (Default: Apple Silicon chip M / Optional: --universal) ──
@@ -81,6 +99,9 @@ fi
 if [ -f "LICENSE" ]; then
     cp "LICENSE" "${RESOURCES}/LICENSE"
 fi
+if [ -f "THIRD_PARTY_NOTICES.md" ]; then
+    cp "THIRD_PARTY_NOTICES.md" "${RESOURCES}/THIRD_PARTY_NOTICES.md"
+fi
 
 # Info.plist — LSUIElement hides dock icon (menu-bar only)
 cat > "${CONTENTS}/Info.plist" << 'PLIST'
@@ -100,9 +121,9 @@ cat > "${CONTENTS}/Info.plist" << 'PLIST'
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleVersion</key>
-    <string>2.0.6</string>
+    <string>2.0.7</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.6</string>
+    <string>2.0.7</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
@@ -119,6 +140,10 @@ cat > "${CONTENTS}/Info.plist" << 'PLIST'
     <string>HyperMac cần quyền ghi âm thanh hệ thống để điều chỉnh âm lượng và tắt tiếng riêng cho từng ứng dụng.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>HyperMac sử dụng AppleEvents để điều khiển các ứng dụng và màn hình.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>HyperMac chỉ bật camera khi bàn phím và chuột đứng yên đủ thời gian bạn cấu hình để kiểm tra có người ngồi tại bàn hay không và tự động khóa màn hình (Command+Control+Q) khi bạn rời đi.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
+    <true/>
 </dict>
 </plist>
 PLIST
@@ -173,16 +198,30 @@ fi
 
 # ── Step 4: Install to /Applications/ ──
 echo "🚀 Installing to /Applications/HyperMac.app..."
-pkill -9 HyperMac 2>/dev/null || true
+graceful_quit_app "HyperMac" "com.opensource.hypermac"
+graceful_quit_app "PresenceLock" "com.local.PresenceLock"
 pkill -9 DisplayControl 2>/dev/null || true
-sleep 0.3
-rm -rf /Applications/HyperMac.app
-cp -R "${APP_DIR}" /Applications/HyperMac.app
+STAGE="/Applications/HyperMac.app.new.$$"
+BACKUP="/Applications/HyperMac.app.bak.$$"
+rm -rf "${STAGE}" "${BACKUP}"
+cp -R "${APP_DIR}" "${STAGE}"
+if [ -e /Applications/HyperMac.app ]; then
+    mv /Applications/HyperMac.app "${BACKUP}"
+fi
+if ! mv "${STAGE}" /Applications/HyperMac.app; then
+    if [ -e "${BACKUP}" ]; then
+        mv "${BACKUP}" /Applications/HyperMac.app
+    fi
+    exit 1
+fi
 rm -rf /Applications/DisplayControl.app 2>/dev/null || true
 
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."
 open /Applications/HyperMac.app
+if [ -e "${BACKUP}" ]; then
+    rm -rf "${BACKUP}" || true
+fi
 
 sleep 1
 PID=$(pgrep -x HyperMac || true)

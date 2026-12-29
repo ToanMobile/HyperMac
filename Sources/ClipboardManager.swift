@@ -998,6 +998,7 @@ public class ClipboardManager: ObservableObject {
         gIsClipboardSearchEmpty = true
         self.isHUDVisible = true
         gIsClipboardHUDVisible = true
+        VietnameseTelexTapBridge.shared.clearContext()
 
         if hudPanel == nil {
             createHUDPanel()
@@ -1027,6 +1028,7 @@ public class ClipboardManager: ObservableObject {
         guard isHUDVisible else { return }
         self.isHUDVisible = false
         gIsClipboardHUDVisible = false
+        VietnameseTelexTapBridge.shared.clearContext()
         self.pendingClearAllConfirm = false
         hudPanel?.orderOut(nil)
     }
