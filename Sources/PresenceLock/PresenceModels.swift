@@ -38,6 +38,7 @@ public struct MonitorSnapshot: Equatable, Sendable {
     public let lastCheckDate: Date?
     public let autoLockCount: Int
     public let lastMessage: String?
+    public let lastFailureMessage: String?
     public let isDryRun: Bool
 
     public init(
@@ -49,6 +50,7 @@ public struct MonitorSnapshot: Equatable, Sendable {
         lastCheckDate: Date?,
         autoLockCount: Int,
         lastMessage: String?,
+        lastFailureMessage: String? = nil,
         isDryRun: Bool
     ) {
         self.state = state
@@ -59,6 +61,7 @@ public struct MonitorSnapshot: Equatable, Sendable {
         self.lastCheckDate = lastCheckDate
         self.autoLockCount = autoLockCount
         self.lastMessage = lastMessage
+        self.lastFailureMessage = lastFailureMessage
         self.isDryRun = isDryRun
     }
 }

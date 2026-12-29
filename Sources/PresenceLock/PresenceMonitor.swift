@@ -36,17 +36,25 @@ public final class PresenceMonitor {
     private let scheduleStore: ActiveScheduleStoring?
     private let calendar: Calendar
 
+    private enum PostPermissionDesiredState {
+        case none
+        case active
+        case paused
+    }
+
     private var state: MonitorState = .idle
     private var nextCheckDate: Date?
     private var lastOutcome: PresenceCheckOutcome?
     private var lastCheckDate: Date?
     private var autoLockCount: Int = 0
     private var lastMessage: String?
+    private var lastFailureMessage: String?
 
     private var stateGeneration: UInt64 = 0
     private var pendingTimer: CancellableToken?
     private var activeCheckTask: Task<Void, Never>?
     private var isRequestingPermission: Bool = false
+    private var postPermissionDesiredState: PostPermissionDesiredState = .none
     private var hasUnconfirmedLockAttempt: Bool = false
 
     public var onSnapshotChange: (@MainActor (MonitorSnapshot) -> Void)?
@@ -61,6 +69,7 @@ public final class PresenceMonitor {
             lastCheckDate: lastCheckDate,
             autoLockCount: autoLockCount,
             lastMessage: lastMessage,
+            lastFailureMessage: lastFailureMessage,
             isDryRun: screenLocker.isDryRun
         )
     }
@@ -119,12 +128,17 @@ public final class PresenceMonitor {
             self?.handleSessionDidUnlock()
         }
         self.sessionObserver.onSystemWakeOrClockChange = { [weak self] in
+            self?.reconcileSessionLockState()
             self?.reevaluateSchedule()
         }
     }
 
     public func start() async {
-        guard state != .monitoring, state != .checking, !isRequestingPermission else {
+        if isRequestingPermission {
+            postPermissionDesiredState = .active
+            return
+        }
+        guard state != .monitoring, state != .checking else {
             return
         }
 
@@ -134,21 +148,27 @@ public final class PresenceMonitor {
             enterActiveOrLockedState()
 
         case .notDetermined:
-            let generation = stateGeneration
             isRequestingPermission = true
+            postPermissionDesiredState = .active
             lastMessage = "Đang chờ cấp quyền truy cập Camera từ macOS..."
             emitSnapshot()
             let granted = await checker.requestPermission()
             isRequestingPermission = false
 
-            guard !Task.isCancelled, generation == stateGeneration else {
-                return
-            }
+            let desired = postPermissionDesiredState
+            postPermissionDesiredState = .none
 
-            if granted {
-                enterActiveOrLockedState()
-            } else {
-                enterPermissionRequired(message: "Chưa được cấp quyền Camera. Hãy bật quyền trong Cài đặt Hệ thống.")
+            switch desired {
+            case .none:
+                return
+            case .paused:
+                return
+            case .active:
+                if granted {
+                    enterActiveOrLockedState()
+                } else {
+                    enterPermissionRequired(message: "Chưa được cấp quyền Camera. Hãy bật quyền trong Cài đặt Hệ thống.")
+                }
             }
 
         case .denied, .restricted:
@@ -174,6 +194,9 @@ public final class PresenceMonitor {
 
     public func pause() {
         stateGeneration &+= 1
+        if isRequestingPermission {
+            postPermissionDesiredState = .paused
+        }
         hasUnconfirmedLockAttempt = false
         cancelScheduledAndActiveWork()
         activityManager.endMonitoringActivity()
@@ -184,6 +207,10 @@ public final class PresenceMonitor {
     }
 
     public func resume() async {
+        if isRequestingPermission {
+            postPermissionDesiredState = .active
+            return
+        }
         switch state {
         case .permissionRequired:
             await start()
@@ -201,12 +228,14 @@ public final class PresenceMonitor {
 
     public func stop() {
         stateGeneration &+= 1
+        postPermissionDesiredState = .none
         hasUnconfirmedLockAttempt = false
         cancelScheduledAndActiveWork()
         sessionObserver.stopObserving()
         activityManager.endMonitoringActivity()
         state = .idle
         nextCheckDate = nil
+        lastFailureMessage = nil
         emitSnapshot()
     }
 
@@ -271,6 +300,7 @@ public final class PresenceMonitor {
 
     private func enterActiveOrLockedState() {
         cancelScheduledAndActiveWork()
+        lastFailureMessage = nil
         sessionObserver.startObserving()
 
         if sessionObserver.isScreenLocked {
@@ -501,6 +531,7 @@ public final class PresenceMonitor {
 
         switch outcome {
         case .present(let faceCount, let humanCount):
+            lastFailureMessage = nil
             lastMessage = "Có người ngồi tại bàn (\(faceCount) khuôn mặt, \(humanCount) thân trên)."
             state = .monitoring
             scheduleNextCheck()
@@ -528,6 +559,7 @@ public final class PresenceMonitor {
             let lockResult = screenLocker.lockScreen()
             switch lockResult {
             case .locked:
+                lastFailureMessage = nil
                 autoLockCount += 1
                 if screenLocker.isDryRun {
                     lastMessage = "Dry-run: không có người ngồi tại bàn — đã giả lập khóa màn hình (Cmd+Ctrl+Q)."
@@ -542,6 +574,7 @@ public final class PresenceMonitor {
                 }
 
             case .failed(let reason):
+                lastFailureMessage = "Khóa màn hình thất bại: \(reason)"
                 lastMessage = "Không có người ngồi tại bàn nhưng khóa màn hình thất bại: \(reason)"
                 state = .monitoring
                 scheduleNextCheck()
@@ -549,9 +582,11 @@ public final class PresenceMonitor {
             }
 
         case .permissionDenied:
+            lastFailureMessage = nil
             enterPermissionRequired(message: "Quyền Camera bị từ chối. Không khóa màn hình.")
 
         case .error(let reason):
+            lastFailureMessage = "Lỗi camera: \(reason)"
             lastMessage = "Lỗi camera (không khóa máy): \(reason)"
             state = .monitoring
             scheduleNextCheck()
@@ -688,6 +723,7 @@ public final class PresenceMonitor {
 
         stateGeneration &+= 1
         state = .monitoring
+        lastFailureMessage = "Lệnh khóa màn hình chưa có hiệu lực — tiếp tục theo dõi."
         lastMessage = "Lệnh khóa màn hình chưa có hiệu lực — tiếp tục theo dõi."
         activityManager.beginMonitoringActivity()
         scheduleNextCheck()

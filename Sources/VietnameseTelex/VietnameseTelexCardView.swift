@@ -147,21 +147,21 @@ public struct VietnameseTelexCardView: View {
                     )
 
                     optionToggle(
-                        title: tr("Bỏ dấu tự do (nhana → nhân)", "Free mark placement"),
-                        isOn: Binding(get: { manager.config.freeMarking }, set: { manager.setFreeMarking($0) })
-                    )
-
-                    optionToggle(
                         title: tr("Thông minh giữ tiếng Anh & code (VietTelex)", "Smart English & code restore (VietTelex)"),
                         isOn: Binding(get: { manager.config.smartEnglishRestore }, set: { manager.setSmartEnglishRestore($0) })
                     )
 
-                    optionToggle(
-                        title: tr("Gõ nhanh phụ âm (cc→ch, tt→th…)", "Quick Telex (cc→ch, tt→th…)"),
-                        isOn: Binding(get: { manager.config.quickTelex }, set: { manager.setQuickTelex($0) })
-                    )
-
                     if manager.config.inputMethod != .vni {
+                        optionToggle(
+                            title: tr("Bỏ dấu tự do (nhana → nhân)", "Free mark placement"),
+                            isOn: Binding(get: { manager.config.freeMarking }, set: { manager.setFreeMarking($0) })
+                        )
+
+                        optionToggle(
+                            title: tr("Gõ nhanh phụ âm (cc→ch, tt→th…)", "Quick Telex (cc→ch, tt→th…)"),
+                            isOn: Binding(get: { manager.config.quickTelex }, set: { manager.setQuickTelex($0) })
+                        )
+
                         optionToggle(
                             title: tr("Phím [ → ơ, ] → ư", "Bracket vowels ([ → ơ, ] → ư)"),
                             isOn: Binding(get: { manager.config.bracketVowels }, set: { manager.setBracketVowels($0) })
@@ -215,7 +215,10 @@ public struct VietnameseTelexCardView: View {
         case .activeVietnamese:
             return tr("Đang gõ Tiếng Việt (\(manager.config.inputMethod.displayName))", "Vietnamese active (\(manager.config.inputMethod.displayName))")
         case .activeEnglish:
-            return tr("Đang gõ English · Bấm ⌃⇧ để bật Tiếng Việt", "English mode · Press ⌃⇧ for Vietnamese")
+            if manager.config.toggleHotkeyEnabled {
+                return tr("Đang gõ English · Bấm ⌃⇧ để bật Tiếng Việt", "English mode · Press ⌃⇧ for Vietnamese")
+            }
+            return tr("Đang gõ English · Bấm nút E để bật Tiếng Việt", "English mode · Click E for Vietnamese")
         }
     }
 

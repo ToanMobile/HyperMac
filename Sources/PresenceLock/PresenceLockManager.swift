@@ -12,6 +12,7 @@ public final class PresenceLockManager: ObservableObject {
     public static let featureEnabledKey = "hypermac_presence_lock_enabled"
 
     @Published public private(set) var isFeatureEnabled: Bool
+    @Published public private(set) var hasCameraHardware: Bool
     @Published public private(set) var snapshot: MonitorSnapshot
     @Published public var intervalInputText: String
     @Published public var scheduleStartText: String
@@ -23,8 +24,11 @@ public final class PresenceLockManager: ObservableObject {
 
     private let monitor: PresenceMonitor
     private let defaults: UserDefaults
+    private let cameraHardwareProvider: @Sendable () -> Bool
     private let onFeatureToggleRefreshPermissions: @MainActor () -> Void
     private var cancellables: Set<AnyCancellable> = []
+    private var pendingMonitorTask: Task<Void, Never>?
+    private var transitionGeneration: UInt64 = 0
     private var isStarted = false
     private var userManuallyPaused = false
     private var isCaffeinateActive = false
@@ -34,11 +38,28 @@ public final class PresenceLockManager: ObservableObject {
         let isDryRun = ProcessInfo.processInfo.environment["HYPERMAC_PRESENCE_DRY_RUN"] == "1"
             || ProcessInfo.processInfo.arguments.contains("--presence-dry-run")
         let isPreview = ProcessInfo.processInfo.environment["HYPERMAC_PREVIEW"] == "1"
+        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.arguments.contains(where: { $0.contains("xctest") || $0.contains("swiftpm-testing-helper") })
 
-        if !isPreview {
-            let migration = PresenceLockMigration.migrateIfNeeded()
-            if migration.shouldEnableLaunchAtLogin && !LaunchAtLoginManager.shared.isEnabled {
-                LaunchAtLoginManager.shared.setEnabled(true)
+        if !isPreview && !isTesting {
+            // Stop any running standalone PresenceLock (e.g. after ZIP/DMG drag-install) so two
+            // monitors never compete for the camera or lock the screen independently.
+            PresenceLockMigration.retireRunningStandalonePresenceLock()
+            let migration = PresenceLockMigration.migrateIfNeeded(
+                isLegacyLoginItemActive: {
+                    LaunchAtLoginManager.isLegacyLoginItemActive(name: PresenceLockMigration.legacyLoginItemName)
+                }
+            )
+            if migration.shouldEnableLaunchAtLogin {
+                // Always invoke setEnabled(true) rather than trusting stale cached `isEnabled`,
+                // and mark login migration complete ONLY once registration is confirmed active.
+                LaunchAtLoginManager.shared.setEnabled(true) { succeeded in
+                    guard succeeded else { return }
+                    PresenceLockMigration.markLoginMigrationCompleted()
+                    DispatchQueue.global(qos: .utility).async {
+                        LaunchAtLoginManager.removeLegacyLoginItem(name: PresenceLockMigration.legacyLoginItemName)
+                    }
+                }
             }
         }
 
@@ -61,6 +82,7 @@ public final class PresenceLockManager: ObservableObject {
             monitor: monitor,
             defaults: .standard,
             observeHyperMacManagers: !isPreview,
+            cameraHardwareProvider: { AVCaptureDevice.default(for: .video) != nil },
             onFeatureToggleRefreshPermissions: {
                 PermissionsManager.shared.refreshStatus()
             }
@@ -71,11 +93,14 @@ public final class PresenceLockManager: ObservableObject {
         monitor: PresenceMonitor,
         defaults: UserDefaults = .standard,
         observeHyperMacManagers: Bool = false,
+        cameraHardwareProvider: @escaping @Sendable () -> Bool = { AVCaptureDevice.default(for: .video) != nil },
         onFeatureToggleRefreshPermissions: @escaping @MainActor () -> Void = {}
     ) {
         self.monitor = monitor
         self.defaults = defaults
+        self.cameraHardwareProvider = cameraHardwareProvider
         self.onFeatureToggleRefreshPermissions = onFeatureToggleRefreshPermissions
+        self.hasCameraHardware = cameraHardwareProvider()
 
         if defaults.object(forKey: Self.featureEnabledKey) != nil {
             self.isFeatureEnabled = defaults.bool(forKey: Self.featureEnabledKey)
@@ -151,16 +176,57 @@ public final class PresenceLockManager: ObservableObject {
             reason = nil
         }
 
-        let wasInhibited = isInhibitedByHyperMac
         isInhibitedByHyperMac = shouldInhibit
         inhibitReason = reason
 
-        guard isStarted, isFeatureEnabled else { return }
-        if shouldInhibit && !wasInhibited {
+        guard isStarted else { return }
+        reconcileMonitorState()
+    }
+
+    /// Single source of truth driving `PresenceMonitor` from `(isStarted, isFeatureEnabled,
+    /// hasCameraHardware, isInhibitedByHyperMac, userManuallyPaused)`.
+    /// Cancels any queued async start/resume task so rapid toggles or inhibition transitions
+    /// can never reactivate camera monitoring after disable/stop/inhibit/pause.
+    private func reconcileMonitorState() {
+        pendingMonitorTask?.cancel()
+        pendingMonitorTask = nil
+        transitionGeneration &+= 1
+        let gen = transitionGeneration
+
+        hasCameraHardware = cameraHardwareProvider()
+
+        guard isStarted, isFeatureEnabled, hasCameraHardware else {
+            monitor.stop()
+            return
+        }
+
+        if isInhibitedByHyperMac || userManuallyPaused {
             monitor.pause()
-        } else if !shouldInhibit && wasInhibited && !userManuallyPaused {
-            Task { @MainActor [weak self] in
-                await self?.monitor.resume()
+            return
+        }
+
+        pendingMonitorTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled, self.transitionGeneration == gen else { return }
+            guard self.isStarted,
+                  self.isFeatureEnabled,
+                  self.hasCameraHardware,
+                  !self.isInhibitedByHyperMac,
+                  !self.userManuallyPaused else {
+                return
+            }
+
+            if self.monitor.snapshot.state == .pausedByUser {
+                await self.monitor.resume()
+            } else {
+                await self.monitor.start()
+            }
+
+            guard !Task.isCancelled, self.transitionGeneration == gen else { return }
+            if !self.isStarted || !self.isFeatureEnabled || !self.hasCameraHardware {
+                self.monitor.stop()
+            } else if self.isInhibitedByHyperMac || self.userManuallyPaused {
+                self.monitor.pause()
             }
         }
     }
@@ -168,20 +234,7 @@ public final class PresenceLockManager: ObservableObject {
     public func startIfEnabled() {
         guard !isStarted else { return }
         isStarted = true
-        guard isFeatureEnabled else { return }
-        if isInhibitedByHyperMac {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.monitor.start()
-                if self.isInhibitedByHyperMac {
-                    self.monitor.pause()
-                }
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                await self?.monitor.start()
-            }
-        }
+        reconcileMonitorState()
     }
 
     public func setFeatureEnabled(_ enabled: Bool) {
@@ -190,26 +243,21 @@ public final class PresenceLockManager: ObservableObject {
         isFeatureEnabled = enabled
         defaults.set(enabled, forKey: Self.featureEnabledKey)
         onFeatureToggleRefreshPermissions()
-
+        userManuallyPaused = false
         if enabled {
             isStarted = true
-            userManuallyPaused = false
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.monitor.start()
-                if self.isInhibitedByHyperMac {
-                    self.monitor.pause()
-                }
-            }
-        } else {
-            userManuallyPaused = false
-            monitor.stop()
         }
+        reconcileMonitorState()
     }
 
     public func setPopoverVisible(_ visible: Bool) {
         if visible {
-            if isFeatureEnabled && !isInhibitedByHyperMac {
+            let hadCamera = hasCameraHardware
+            hasCameraHardware = cameraHardwareProvider()
+            monitor.reconcileSessionLockState()
+            if hasCameraHardware != hadCamera && isStarted {
+                reconcileMonitorState()
+            } else if hasCameraHardware && isFeatureEnabled && !isInhibitedByHyperMac && !userManuallyPaused {
                 monitor.refreshPermissionIfNeeded()
             }
         } else {
@@ -219,23 +267,24 @@ public final class PresenceLockManager: ObservableObject {
 
     public func stopSync() {
         commitAllPendingInputs()
-        monitor.stop()
+        pendingMonitorTask?.cancel()
+        pendingMonitorTask = nil
+        transitionGeneration &+= 1
         isStarted = false
+        monitor.stop()
     }
 
     // MARK: - Controls
 
     public func togglePauseResume() {
-        guard isFeatureEnabled, !isInhibitedByHyperMac else { return }
+        guard isFeatureEnabled, hasCameraHardware, !isInhibitedByHyperMac else { return }
         switch snapshot.state {
         case .monitoring, .checking, .pausedOutsideSchedule:
             userManuallyPaused = true
-            monitor.pause()
+            reconcileMonitorState()
         case .pausedByUser, .idle, .permissionRequired:
             userManuallyPaused = false
-            Task { @MainActor [weak self] in
-                await self?.monitor.resume()
-            }
+            reconcileMonitorState()
         case .pausedScreenLocked:
             break
         }
@@ -243,7 +292,7 @@ public final class PresenceLockManager: ObservableObject {
 
     public func checkNow() {
         commitAllPendingInputs()
-        guard isFeatureEnabled, !isInhibitedByHyperMac else { return }
+        guard isFeatureEnabled, hasCameraHardware, !isInhibitedByHyperMac else { return }
         monitor.checkNow()
     }
 

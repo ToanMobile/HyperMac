@@ -1,18 +1,18 @@
 # HyperMac — Tiện ích menu bar cho macOS
 
-[![Phiên bản mới nhất](https://img.shields.io/github/v/release/mrgoose000000-gif/HyperMac)](https://github.com/mrgoose000000-gif/HyperMac/releases/latest)
+[![Phiên bản mới nhất](https://img.shields.io/github/v/release/ToanMobile/HyperMac)](https://github.com/ToanMobile/HyperMac/releases/latest)
 [![macOS 14 trở lên](https://img.shields.io/badge/macOS-14%2B-black.svg)](#tải-và-cài-đặt)
 [![Universal 2](https://img.shields.io/badge/Universal%202-Apple%20Silicon%20%2F%20Intel-blue.svg)](#tải-và-cài-đặt)
 [![GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Donate](https://img.shields.io/badge/Donate-Ủng%20hộ-ff69b4.svg)](#-ủng-hộ-phát-triển-donate)
 
-HyperMac gom các tiện ích thường dùng vào một biểu tượng `⌘` trên thanh menu. Bạn có thể chia cửa sổ, chuyển cửa sổ bằng AltTab, quản lý clipboard, chụp màn hình và quét chữ, chỉnh màn hình, theo dõi phần cứng và dọn dẹp tệp. Từ v2.0.1, HyperMac miễn phí và mã nguồn mở. App không yêu cầu kích hoạt hoặc đăng ký bản quyền. Donate là ủng hộ tự nguyện.
+HyperMac (fork `ToanMobile/HyperMac`) gom các tiện ích thường dùng vào một biểu tượng `⌘` trên thanh menu: bộ gõ Tiếng Việt Telex/Simple Telex/VNI (lõi [VietTelex](https://github.com/ptrinh/VietTelex) MIT), tự khóa màn hình theo camera khi rời bàn (`PresenceLock`), chia cửa sổ, chuyển cửa sổ bằng AltTab, quản lý clipboard, chụp màn hình và quét chữ, chỉnh màn hình, theo dõi phần cứng và dọn dẹp tệp.
 
 ## Tải và cài đặt
 
 **Yêu cầu macOS 14 trở lên.** Bộ cài Universal 2 chạy trên Apple Silicon và Intel. Điều khiển quạt, cảm biến, giới hạn sạc và một số chức năng màn hình phụ thuộc phần cứng và phiên bản macOS. Chỉnh âm lượng từng ứng dụng cần macOS 14.2 trở lên.
 
-[Tải HyperMac ZIP](https://github.com/mrgoose000000-gif/HyperMac/releases/latest/download/HyperMac.zip) · [Xem DMG, SHA-256 và mã nguồn theo phiên bản](https://github.com/mrgoose000000-gif/HyperMac/releases/latest)
+[Tải HyperMac ZIP](https://github.com/ToanMobile/HyperMac/releases/latest/download/HyperMac.zip) · [Xem DMG, SHA-256 và mã nguồn theo phiên bản](https://github.com/ToanMobile/HyperMac/releases/latest)
 
 1. Giải nén ZIP rồi kéo `HyperMac.app` vào **Applications**. Nếu tải DMG, mở DMG rồi kéo app vào **Applications**.
 2. Mở HyperMac. Bảng điều khiển nằm ở biểu tượng `⌘` trên thanh menu.
@@ -30,7 +30,8 @@ HyperMac hiển thị tình trạng cấp quyền trong tab **Màn hình**. Bạ
 
 | Quyền hoặc thành phần | Dùng cho | Nếu bỏ qua |
 | --- | --- | --- |
-| **Trợ năng (Accessibility)** | Phím tắt toàn hệ thống, chia và chuyển cửa sổ, gom thanh menu, thao tác Finder. | Các tính năng cần đọc hoặc điều khiển giao diện sẽ bị giới hạn. |
+| **Trợ năng (Accessibility)** | Bộ gõ Tiếng Việt (Telex/VNI), phím tắt toàn hệ thống, chia và chuyển cửa sổ, gom thanh menu, thao tác Finder. | Bộ gõ Tiếng Việt và các tính năng cần đọc hoặc điều khiển giao diện sẽ bị giới hạn. |
+| **Camera** | Tự khóa màn hình khi rời bàn (`PresenceLock` — chỉ chụp 1 khung hình cục bộ sau khi bàn phím/chuột đứng yên đủ giây cấu hình, không ghi hình/không gửi ra ngoài). | Tắt tự khóa màn hình theo camera; các tính năng khác hoạt động bình thường. |
 | **Ghi màn hình (Screen Recording)** | Chụp màn hình, quét chữ từ ảnh chụp và xem trước cửa sổ trong AltTab. | AltTab vẫn có thể hiện biểu tượng ứng dụng. Chụp màn hình và OCR từ màn hình cần quyền này. |
 | **Ghi âm thanh hệ thống** | Chỉnh hoặc tắt âm thanh đầu ra của từng ứng dụng. | Bộ trộn âm lượng không điều chỉnh được âm thanh của ứng dụng. |
 | **Helper phần cứng (SMC)** | Điều khiển quạt và các chế độ giới hạn sạc cần ghi vào SMC. Cài helper cần xác thực quản trị. | Các chế độ cần helper không hoạt động. Khả năng giới hạn sạc qua hệ thống còn tùy máy. |
@@ -44,6 +45,7 @@ Bạn có thể đổi phím tắt trong tab **Phím tắt**. Một số tổ h�
 
 | Thao tác | Phím tắt |
 | --- | --- |
+| Chuyển nhanh gõ Tiếng Việt (V) / English (E) | `⌃⇧` (nhả nhanh Control + Shift) |
 | Chuyển cửa sổ | `⌘Tab` hoặc `⌥Tab` |
 | Lịch sử Clipboard | `⇧⌘C` |
 | Sao chép / Dán | `⌘C` / `⌘V`. Gán thêm phím trong **Tự gán phím → Sao chép và dán**. |
@@ -57,6 +59,8 @@ Bạn có thể đổi phím tắt trong tab **Phím tắt**. Một số tổ h�
 | Chuyển cửa sổ giữa các màn hình | `⌥⌘←` / `⌥⌘→` |
 | Mở lại màn hình tích hợp | `⌃⌥⌘1` |
 
+- **Bộ gõ Tiếng Việt (VietTelex Core · MIT):** Hỗ trợ Telex, Simple Telex và VNI, tự giữ từ tiếng Anh & code, sửa lỗi tự điền trên Chrome/Safari/Excel/Spotlight, tự nhường khi phát hiện nguồn gõ Tiếng Việt của macOS hoặc ứng dụng bộ gõ ngoài và tự bỏ qua trên các ứng dụng Remote Desktop / VM. Chọn nguồn gõ bàn phím **ABC** trên macOS để sử dụng không bị gõ đúp.
+- **Tự khóa màn hình theo Camera (PresenceLock):** Sau khi bàn phím và chuột đứng yên đủ số giây cấu hình (mặc định 5s), kiểm tra khuôn mặt/thân trên cục bộ bằng Apple Vision và tự khóa màn hình (`⌘⌃Q`) khi bạn rời bàn. Hỗ trợ khung giờ hành chính (mặc định `09:00–17:30`), chọn thứ trong tuần (`T2–T6`), tự động tạm nhường khi bật Chống sleep (`Caffeinate`) hoặc Màn hình ảo.
 - **Cửa sổ và Finder:** Chọn **Giữ kích thước** hoặc **Co giãn theo màn hình** trong **Phím tắt → Chia cửa sổ**. Khi bật tính năng Cắt/Dán Finder, dùng `⌘X` rồi `⌘V` để di chuyển tệp.
 - **Clipboard và ảnh chụp:** Tìm kiếm, ghim và dán từ lịch sử clipboard. Trình chụp màn hình hỗ trợ vẽ, chèn chữ, làm mờ kiểu pixel và hoàn tác.
 - **Màn hình:** Chỉnh độ phân giải và tần số quét trong các chế độ macOS hỗ trợ, chỉnh sáng màn ngoài qua gamma, ngắt mềm màn và tạo màn hình ảo, gồm cấu hình ultrawide.
@@ -72,18 +76,24 @@ Biểu mẫu Google có thể yêu cầu đăng nhập. Chỉ gửi mã bản qu
 
 ## Tự biên dịch
 
-Cần Xcode hoặc Xcode Command Line Tools tương thích với SDK macOS. Ví dụ, để đóng gói đúng mã nguồn của v2.0.6:
+Cần Xcode hoặc Xcode Command Line Tools tương thích với SDK macOS. Ví dụ, để đóng gói đúng mã nguồn của v2.0.7:
 
 ```bash
-git clone https://github.com/mrgoose000000-gif/HyperMac.git
+git clone https://github.com/ToanMobile/HyperMac.git
 cd HyperMac
-git switch --detach v2.0.6
+git switch --detach v2.0.7
 ./build.sh --no-run --universal
 ```
 
 Gói build nằm trong `build/`. Tùy chọn `--no-run` chỉ đóng gói. Để biên dịch nhanh cho kiến trúc của máy đang dùng, có thể chạy `swift build -c release`.
 
 ## Nhật ký phiên bản
+
+### [v2.0.7]
+
+- **Bộ gõ Tiếng Việt (Telex / Simple Telex / VNI):** Tích hợp trực tiếp lõi `TelexCore` từ [ptrinh/VietTelex](https://github.com/ptrinh/VietTelex) (MIT) cùng cơ chế sửa tự điền & phím tắt `⌃⇧` tham khảo từ [ninhhaidang/dkey](https://github.com/ninhhaidang/dkey) (MIT), hiển thị huy hiệu `V` / `E` trên thanh menu, tự phát hiện xung đột nguồn gõ / bộ gõ ngoài và tự bỏ qua ứng dụng Remote Desktop / VM.
+- **Tự khóa màn hình theo Camera (PresenceLock):** Gộp hoàn chỉnh tính năng tự khóa màn hình theo camera + lịch hoạt động theo giờ và thứ trong tuần (`T2–T6`) vào tab Phím tắt, tự di trú cài đặt từ bản `PresenceLock.app` độc lập và tạm nhường khi bật Chống sleep hoặc Màn hình ảo.
+- **Cập nhật & cấp phép:** Chuyển kênh cập nhật và manifest về fork `ToanMobile/HyperMac`, bổ sung mục quyền Camera trong Trung tâm Cấp quyền và tệp `THIRD_PARTY_NOTICES.md`.
 
 ### [v2.0.6]
 

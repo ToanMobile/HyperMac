@@ -164,6 +164,14 @@ public final class MacOSSystemSessionObserver: SystemSessionObserving {
         guard effectiveRetries > 0 else { return }
 
         remainingUnlockProbeRetries = effectiveRetries
+        // Fast retries first (at `unlockProbeInterval`), then bounded slower backoff for delayed
+        // WindowServer session dictionary updates so monitoring does not stay stuck paused.
+        let delay: TimeInterval
+        if effectiveRetries > 4 {
+            delay = unlockProbeInterval
+        } else {
+            delay = unlockProbeInterval * Double(1 << (4 - effectiveRetries))
+        }
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.unlockProbeWorkItem = nil
@@ -178,7 +186,7 @@ public final class MacOSSystemSessionObserver: SystemSessionObserving {
             }
         }
         unlockProbeWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + unlockProbeInterval, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func cancelUnlockProbe() {

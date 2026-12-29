@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 import TelexCore
@@ -271,16 +272,38 @@ struct VietnameseTelexTests {
         #expect(rebuilt == straddling)
     }
 
-    @Test func conflictDetectionForSystemAndExternalIMEs() {
-        #expect(!VietnameseTelexRules.isConflictingInputSource(type: "TIS Keyboard Layout", id: "com.apple.keylayout.ABC"))
-        #expect(!VietnameseTelexRules.isConflictingInputSource(type: "TIS Keyboard Layout", id: "com.apple.keylayout.US"))
-        #expect(VietnameseTelexRules.isConflictingInputSource(type: "TIS Input Mode", id: "com.apple.inputmethod.VietnameseSimpleTelex"))
-        #expect(VietnameseTelexRules.isConflictingInputSource(type: "TIS Keyboard Layout", id: "com.apple.keylayout.Vietnamese"))
-        #expect(VietnameseTelexRules.isConflictingInputSource(type: "TIS Input Mode", id: "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"))
+    @Test @MainActor func conflictDetectionForSystemAndExternalIMEs() {
+        // Real Carbon TIS constants (#50, #62): kTISTypeKeyboardLayout == "TISTypeKeyboardLayout" (no space!)
+        let layoutType = kTISTypeKeyboardLayout as String
+        let inputModeType = kTISTypeKeyboardInputMode as String
+        #expect(layoutType == "TISTypeKeyboardLayout")
+        #expect(!VietnameseTelexRules.isConflictingInputSource(type: layoutType, id: "com.apple.keylayout.ABC"))
+        #expect(!VietnameseTelexRules.isConflictingInputSource(type: layoutType, id: "com.apple.keylayout.US"))
+        #expect(VietnameseTelexRules.isConflictingInputSource(type: inputModeType, id: "com.apple.inputmethod.VietnameseSimpleTelex"))
+        #expect(VietnameseTelexRules.isConflictingInputSource(type: layoutType, id: "com.apple.keylayout.Vietnamese"))
+        #expect(VietnameseTelexRules.isConflictingInputSource(type: inputModeType, id: "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"))
 
+        // Also validate against live macOS input sources returned by TISCreateInputSourceList
+        if let rawList = TISCreateInputSourceList(nil, false)?.takeRetainedValue() as? [TISInputSource] {
+            for source in rawList {
+                guard let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID),
+                      let typePtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { continue }
+                let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+                let type = Unmanaged<CFString>.fromOpaque(typePtr).takeUnretainedValue() as String
+                if id == "com.apple.keylayout.ABC" || id == "com.apple.keylayout.US" {
+                    #expect(!VietnameseTelexRules.isConflictingInputSource(type: type, id: id))
+                }
+            }
+        }
+
+        // Whole-token bundle ID matching (#57): unrelated apps containing "dkey" or "xkey" inside words must NOT match
         #expect(VietnameseTelexRules.detectConflictingIMEApp(runningApps: [
             ("com.opensource.hypermac", "HyperMac"),
             ("com.apple.Safari", "Safari"),
+            ("com.apple.CloudKeychainProxy", "CloudKeychainProxy"),
+            ("com.example.CommandKey", "CommandKey"),
+            ("com.example.SoundKey", "SoundKey"),
+            ("com.example.BoxKey", "BoxKey"),
         ]) == nil)
         #expect(VietnameseTelexRules.detectConflictingIMEApp(runningApps: [
             ("com.tuyenvm.OpenKey", "OpenKey"),
@@ -294,6 +317,65 @@ struct VietnameseTelexTests {
         #expect(VietnameseTelexRules.detectConflictingIMEApp(runningApps: [
             ("com.xkey.app", "XKey"),
         ]) == "XKey")
+        #expect(VietnameseTelexRules.detectConflictingIMEApp(runningApps: [
+            ("com.dkey.mac", "dKey"),
+        ]) == "dKey")
+    }
+
+    @Test func bridgeBypassesRemoteDesktopClientsAndClearsContextOnConflictToggle() {
+        let bridge = VietnameseTelexTapBridge()
+        bridge.configure(
+            config: .default,
+            hasInputSourceConflict: false,
+            hasExternalAppConflict: false,
+            frontmostBundleID: "com.apple.TextEdit"
+        )
+
+        // 1. Remote Desktop / VM clients from ClientPolicy must pass through untouched (#58, #69)
+        let remoteClients = [
+            "com.microsoft.rdc.macos",
+            "com.parallels.desktop.console",
+            "com.parallels.macvm",
+            "com.utmapp.UTM",
+            "com.utmapp.utm", // case-insensitive check
+            "com.vmware.fusion",
+            "com.apple.ScreenSharing",
+            "com.teamviewer.TeamViewer",
+            "com.google.Chrome.app.cmkncekebbebpfilplodngbpllndjkfo",
+        ]
+        for bid in remoteClients {
+            bridge.updateFrontmostBundleID(bid)
+            for ch in ["t", "h", "u", "w"] {
+                let action = bridge.processKeyEvent(keyCode: 0, characters: ch, flags: [], isAutoRepeat: false)
+                #expect(action == .passThrough, "Expected passthrough in \(bid) for '\(ch)'")
+            }
+        }
+
+        // Ordinary Chrome tab is NOT remote desktop
+        #expect(!VietnameseTelexRules.isRemoteDesktopClient("com.google.Chrome"))
+
+        // 2. Entering & leaving an external IME conflict MUST clear stale composition (#68)
+        bridge.updateFrontmostBundleID("com.apple.TextEdit")
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
+
+        // External IME launches -> conflict becomes true
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: true)
+        #expect(bridge.processKeyEvent(keyCode: 7, characters: "X", flags: [], isAutoRepeat: false) == .passThrough)
+
+        // External IME quits -> conflict becomes false; typing 's' MUST pass through, NOT overwrite 'X' with 'á'
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false) == .passThrough)
+
+        // Same rule for input-source conflict toggle
+        bridge.clearContext()
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
+        bridge.configure(config: .default, hasInputSourceConflict: true, hasExternalAppConflict: false)
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false) == .passThrough)
     }
 
     @Test func userDefaultsTelexConfigStoreRoundTrip() {
@@ -328,7 +410,7 @@ struct VietnameseTelexTests {
         var axGranted = false
         var tapActive = false
         var tisID: String? = "com.apple.inputmethod.VietnameseSimpleTelex"
-        var tisType: String? = "TIS Input Mode"
+        var tisType: String? = kTISTypeKeyboardInputMode as String
         var apps: [(String?, String?)] = []
         var menuBarCalls = 0
 
@@ -357,13 +439,16 @@ struct VietnameseTelexTests {
         #expect(mgr.menuBarBadge == nil)
         #expect(bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false) == .passThrough)
 
-        // Switch macOS input source to ABC -> activeVietnamese + badge "V"
-        tisType = "TIS Keyboard Layout"
+        // Switch macOS input source to ABC using real Carbon constant -> activeVietnamese + badge "V"
+        tisType = kTISTypeKeyboardLayout as String
         tisID = "com.apple.keylayout.ABC"
         mgr.refreshStatus()
         #expect(mgr.status == .activeVietnamese)
         #expect(mgr.menuBarBadge == "V")
         #expect(menuBarCalls >= 2)
+        // Verify typing actually transforms `a`, `a` -> `â`
+        #expect(bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false) == .passThrough)
+        #expect(bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false) == .replace(backspaces: 1, insert: "â", repostOriginalKey: false))
 
         // External IME launches -> conflictingExternalApp + pass-through
         apps = [("com.xkey.app", "XKey")]
@@ -399,11 +484,15 @@ struct VietnameseTelexTests {
         let savedScreenshot = gIsScreenshotActive
         let savedEditing = gIsScreenshotEditingText
         let savedWindowSnap = gIsWindowSnapEnabled
+        let savedShortcutOverride = gShortcutPerformOverride
+        var performedActions: [ShortcutAction] = []
+        gShortcutPerformOverride = { action in performedActions.append(action) }
         defer {
             gShortcutConfiguration = savedConfig
             gIsScreenshotActive = savedScreenshot
             gIsScreenshotEditingText = savedEditing
             gIsWindowSnapEnabled = savedWindowSnap
+            gShortcutPerformOverride = savedShortcutOverride
             VietnameseTelexTapBridge.shared.configure(
                 config: .default,
                 hasInputSourceConflict: false,

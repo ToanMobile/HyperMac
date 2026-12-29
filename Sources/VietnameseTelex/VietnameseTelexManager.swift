@@ -116,11 +116,20 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         onToggleVietnamese: (@Sendable () -> Void)? = nil
     ) {
         lock.lock()
+        let conflictChanged = (self.hasInputSourceConflict != hasInputSourceConflict)
+            || (self.hasExternalAppConflict != hasExternalAppConflict)
         session.updateConfig(config)
         self.hasInputSourceConflict = hasInputSourceConflict
         self.hasExternalAppConflict = hasExternalAppConflict
+        if conflictChanged {
+            session.resetContext()
+            modifierDetector.cancel()
+        }
         if let frontmostBundleID {
-            self.frontmostBundleID = frontmostBundleID.lowercased()
+            if self.frontmostBundleID != frontmostBundleID {
+                self.frontmostBundleID = frontmostBundleID
+                session.resetContext()
+            }
         }
         if let onToggleVietnamese {
             self.onToggleVietnamese = onToggleVietnamese
@@ -130,7 +139,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
 
     public func updateFrontmostBundleID(_ bundleID: String) {
         lock.lock()
-        frontmostBundleID = bundleID.lowercased()
+        frontmostBundleID = bundleID
         session.resetContext()
         lock.unlock()
     }
@@ -203,10 +212,16 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         keyCode: Int64,
         characters: String,
         flags: CGEventFlags,
-        isAutoRepeat: Bool
+        isAutoRepeat: Bool,
+        bundleID: String? = nil
     ) -> VietnameseSessionAction {
         lock.lock()
         defer { lock.unlock() }
+        let activeBundleID = bundleID ?? frontmostBundleID
+        if VietnameseTelexRules.isRemoteDesktopClient(activeBundleID) {
+            session.resetContext()
+            return .passThrough
+        }
         guard session.config.isFeatureEnabled,
               session.config.isVietnameseEnabled,
               !hasInputSourceConflict,

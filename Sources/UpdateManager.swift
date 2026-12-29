@@ -85,9 +85,12 @@ public class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelega
               host == "github.com" else {
             return nil
         }
-        let path = url.path.lowercased()
+        if url.pathComponents.contains("..") {
+            return nil
+        }
+        let normalizedPath = url.standardized.path.lowercased()
         let requiredPrefix = "/\(forkRepoPath.lowercased())/"
-        guard path.hasPrefix(requiredPrefix) else {
+        guard normalizedPath.hasPrefix(requiredPrefix) else {
             return nil
         }
         return url

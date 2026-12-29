@@ -48,17 +48,32 @@ public struct MacOSScreenLocker: ScreenLocking {
 
         let keyCode = Self.virtualKeyCodeForLowercaseQ()
         guard let source = CGEventSource(stateID: .hidSystemState),
-              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+              let events = Self.createFallbackLockEvents(source: source, keyCode: keyCode) else {
             return .failed("Không tạo được sự kiện phím Command+Control+Q.")
+        }
+
+        events.keyDown.post(tap: .cghidEventTap)
+        events.keyUp.post(tap: .cghidEventTap)
+        return .locked
+    }
+
+    internal static func createFallbackLockEvents(
+        source: CGEventSource?,
+        keyCode: CGKeyCode
+    ) -> (keyDown: CGEvent, keyUp: CGEvent)? {
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return nil
         }
 
         let flags: CGEventFlags = [.maskCommand, .maskControl]
         keyDown.flags = flags
         keyUp.flags = flags
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
-        return .locked
+        // Tag with HyperMac's synthetic marker so KeyInterceptor (Screenshot overlay,
+        // ShortcutRecorder, etc.) never swallows or records PresenceLock's own lock shortcut.
+        keyDown.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: kHyperMacSyntheticEventMarker)
+        return (keyDown, keyUp)
     }
 
     public static func virtualKeyCodeForLowercaseQ() -> CGKeyCode {

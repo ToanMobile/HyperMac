@@ -2,6 +2,7 @@
 // HyperMac — Vietnamese Telex Session (wraps MIT TelexCore from ptrinh/VietTelex;
 // ModifierTapDetector & AutocompleteFixStrategy adapted from ninhhaidang/dkey, MIT License).
 
+import Carbon
 import CoreGraphics
 import Foundation
 @preconcurrency import TelexCore
@@ -154,10 +155,23 @@ public enum VietnameseTelexRules {
         return chunks
     }
 
+    private static let loweredRemoteDesktopBundleIDs: Set<String> = Set(
+        ClientPolicy.forcePassthroughBundleIDs.map { $0.lowercased() }
+    )
+
+    /// Returns true for Remote Desktop / VM / screen-sharing apps (vendored `TelexCore.ClientPolicy`)
+    /// that forward raw scancodes rather than Unicode text payloads.
+    public static func isRemoteDesktopClient(_ bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        if ClientPolicy.isRemoteDesktop(bundleID) { return true }
+        let lowered = bundleID.lowercased()
+        if loweredRemoteDesktopBundleIDs.contains(lowered) { return true }
+        return ClientPolicy.isChromeRemoteDesktopApp(lowered)
+    }
+
     /// Returns true when macOS's selected keyboard input source is a native Vietnamese or non-ASCII IME
     /// (e.g. `com.apple.inputmethod.VietnameseSimpleTelex`, CJK IMK) that would double-process keys.
     public static func isConflictingInputSource(type: String?, id: String?) -> Bool {
-        let normalizedType = (type ?? "").lowercased()
         let normalizedID = (id ?? "").lowercased()
         if normalizedID.contains("vietnamese")
             || normalizedID.contains("viettelex")
@@ -165,12 +179,17 @@ public enum VietnameseTelexRules {
             || normalizedID.contains("vni") {
             return true
         }
-        // Standard ASCII keyboard layouts have type "TIS Keyboard Layout"; input modes / IMK IMEs use
-        // "TIS Input Mode" or "TIS Keyboard Input Method".
-        if !normalizedType.isEmpty && !normalizedType.contains("keyboard layout") {
-            return true
+        guard let rawType = type, !rawType.isEmpty else {
+            return false
         }
-        return false
+        // Standard ASCII keyboard layouts report `kTISTypeKeyboardLayout` ("TISTypeKeyboardLayout").
+        // IMK input methods and input modes report `kTISTypeKeyboardInputMethodModeEnabled` /
+        // `kTISTypeKeyboardInputMode` ("TISTypeKeyboardInputMode", etc.).
+        let keyboardLayoutType = kTISTypeKeyboardLayout as String
+        if rawType.caseInsensitiveCompare(keyboardLayoutType) == .orderedSame {
+            return false
+        }
+        return true
     }
 
     /// Detects third-party Vietnamese IME apps running alongside HyperMac so we automatically yield
@@ -178,7 +197,7 @@ public enum VietnameseTelexRules {
     public static func detectConflictingIMEApp(
         runningApps: [(bundleID: String?, name: String?)]
     ) -> String? {
-        let bundleKeywords = [
+        let bundleKeywords: Set<String> = [
             "openkey", "evkey", "gotiengviet", "gonhanh", "viettelex",
             "xkey", "dkey", "phtv", "unikey", "goxkey", "vietkey",
         ]
@@ -186,12 +205,14 @@ public enum VietnameseTelexRules {
             "openkey", "evkey", "gotiengviet", "gonhanh", "gõ nhanh",
             "viettelex", "việttelex", "xkey", "dkey", "phtv", "unikey", "goxkey",
         ]
+        let tokenSeparators = CharacterSet(charactersIn: ".-_")
         for app in runningApps {
             let bid = (app.bundleID ?? "").lowercased()
             if bid == "com.opensource.hypermac" { continue }
             let name = (app.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let loweredName = name.lowercased()
-            if bundleKeywords.contains(where: { bid.contains($0) }) || exactNames.contains(loweredName) {
+            let tokens = Set(bid.components(separatedBy: tokenSeparators).filter { !$0.isEmpty })
+            if !tokens.isDisjoint(with: bundleKeywords) || exactNames.contains(loweredName) {
                 return name.isEmpty ? (app.bundleID ?? "Vietnamese IME") : name
             }
         }

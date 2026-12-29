@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import Foundation
 import Testing
 @testable import HyperMac
@@ -24,15 +25,34 @@ struct PresenceLockIntegrationTests {
         legacy.set("/Applications/PresenceLock.app", forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath")
         legacy.set(false, forKey: "PresenceLock.launchAtLogin.userDisabled")
 
-        let first = PresenceLockMigration.migrateIfNeeded(from: legacy, to: target)
+        let first = PresenceLockMigration.migrateIfNeeded(
+            from: legacy,
+            to: target,
+            isLegacyLoginItemActive: { true }
+        )
         #expect(first.didMigrateSettings == true)
         #expect(first.shouldEnableLaunchAtLogin == true)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 3.0)
         #expect(target.integer(forKey: "PresenceLock.activeSchedule.endMinutes") == 1070)
 
-        // Second run is a no-op and never overwrites newer HyperMac settings
+        // Login migration flag MUST NOT be marked complete until LaunchAtLoginManager confirms success (#66)
+        #expect(target.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) == false)
+        let retryBeforeConfirm = PresenceLockMigration.migrateIfNeeded(
+            from: legacy,
+            to: target,
+            isLegacyLoginItemActive: { true }
+        )
+        #expect(retryBeforeConfirm.didMigrateSettings == false)
+        #expect(retryBeforeConfirm.shouldEnableLaunchAtLogin == true)
+
+        // Once HyperMac registration succeeds, markLoginMigrationCompleted prevents repeated work
+        PresenceLockMigration.markLoginMigrationCompleted(in: target)
         target.set(15.0, forKey: "PresenceLock.checkIntervalSeconds")
-        let second = PresenceLockMigration.migrateIfNeeded(from: legacy, to: target)
+        let second = PresenceLockMigration.migrateIfNeeded(
+            from: legacy,
+            to: target,
+            isLegacyLoginItemActive: { true }
+        )
         #expect(second.didMigrateSettings == false)
         #expect(second.shouldEnableLaunchAtLogin == false)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 15.0)
@@ -50,11 +70,16 @@ struct PresenceLockIntegrationTests {
 
         legacy.set(3.0, forKey: "PresenceLock.checkIntervalSeconds")
         legacy.set("/Applications/PresenceLock.app", forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath")
-        legacy.set(true, forKey: "PresenceLock.launchAtLogin.userDisabled")
+        legacy.set(false, forKey: "PresenceLock.launchAtLogin.userDisabled")
 
         target.set(20.0, forKey: "PresenceLock.checkIntervalSeconds")
 
-        let res = PresenceLockMigration.migrateIfNeeded(from: legacy, to: target)
+        // Authoritative login-item check returning false overrides stale historical preference (#66)
+        let res = PresenceLockMigration.migrateIfNeeded(
+            from: legacy,
+            to: target,
+            isLegacyLoginItemActive: { false }
+        )
         #expect(res.didMigrateSettings == false)
         #expect(res.shouldEnableLaunchAtLogin == false)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 20.0)
@@ -107,6 +132,7 @@ struct PresenceLockIntegrationTests {
             monitor: monitor,
             defaults: defaults,
             observeHyperMacManagers: false,
+            cameraHardwareProvider: { true },
             onFeatureToggleRefreshPermissions: { permRefreshCount += 1 }
         )
 
@@ -137,6 +163,227 @@ struct PresenceLockIntegrationTests {
         manager.setFeatureEnabled(false)
         #expect(permRefreshCount == 1)
         #expect(manager.snapshot.state == .idle)
+    }
+
+    @Test @MainActor func presenceLockManagerCancelsQueuedTasksAndHandlesCameraLessAndInhibitedPermissionGrant() async {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let monday10 = utc.date(from: DateComponents(calendar: utc, timeZone: utc.timeZone, year: 2026, month: 12, day: 28, hour: 10, minute: 0))!
+
+        // 1. Queued start/resume tasks MUST NOT reactivate monitoring after disable or re-inhibit (#55, #63 P0)
+        let suite1 = "com.opensource.hypermac.tests.plrace.\(UUID().uuidString)"
+        let defaults1 = UserDefaults(suiteName: suite1)!
+        defer { defaults1.removePersistentDomain(forName: suite1) }
+
+        let monitor1 = PresenceMonitor(
+            checker: MockAuthorizedChecker(),
+            screenLocker: DryRunScreenLocker(),
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: MockTimerScheduler(),
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        let mgr1 = PresenceLockManager(
+            monitor: monitor1,
+            defaults: defaults1,
+            observeHyperMacManagers: false,
+            cameraHardwareProvider: { true }
+        )
+        mgr1.startIfEnabled()
+        mgr1.setFeatureEnabled(false) // before queued Task runs
+        for _ in 0..<6 { await Task.yield() }
+        #expect(mgr1.isFeatureEnabled == false)
+        #expect(mgr1.snapshot.state == .idle)
+
+        mgr1.setFeatureEnabled(true)
+        for _ in 0..<6 { await Task.yield() }
+        #expect(mgr1.snapshot.state == .monitoring)
+
+        // Rapid Keep Awake on -> off -> on before queued resume runs
+        mgr1.updateInhibitors(caffeinate: true, virtualDisplay: false)
+        mgr1.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        mgr1.updateInhibitors(caffeinate: true, virtualDisplay: false)
+        for _ in 0..<6 { await Task.yield() }
+        #expect(mgr1.isInhibitedByHyperMac == true)
+        #expect(mgr1.snapshot.state == .pausedByUser)
+
+        // 2. Camera-less Mac MUST NOT start monitor or request camera permission (#56, #72)
+        let suite2 = "com.opensource.hypermac.tests.plnocam.\(UUID().uuidString)"
+        let defaults2 = UserDefaults(suiteName: suite2)!
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+
+        let delayedChecker = MockDelayedPermissionChecker()
+        let activity2 = MockActivityManager()
+        let monitor2 = PresenceMonitor(
+            checker: delayedChecker,
+            screenLocker: DryRunScreenLocker(),
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: MockTimerScheduler(),
+            clock: MockFixedClock(date: monday10),
+            activityManager: activity2,
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        let mgr2 = PresenceLockManager(
+            monitor: monitor2,
+            defaults: defaults2,
+            observeHyperMacManagers: false,
+            cameraHardwareProvider: { false }
+        )
+        mgr2.startIfEnabled()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(mgr2.hasCameraHardware == false)
+        #expect(mgr2.snapshot.state == .idle)
+        #expect(delayedChecker.requestCount == 0)
+        #expect(activity2.beginCount == 0)
+
+        // 3. Permission request interrupted by inhibition cycle MUST resume monitoring once granted (#70)
+        let suite3 = "com.opensource.hypermac.tests.plperm.\(UUID().uuidString)"
+        let defaults3 = UserDefaults(suiteName: suite3)!
+        defer { defaults3.removePersistentDomain(forName: suite3) }
+
+        let slowChecker = MockDelayedPermissionChecker()
+        let session3 = MockUnlockedSessionObserver()
+        let monitor3 = PresenceMonitor(
+            checker: slowChecker,
+            screenLocker: DryRunScreenLocker(),
+            sessionObserver: session3,
+            timerScheduler: MockTimerScheduler(),
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        let mgr3 = PresenceLockManager(
+            monitor: monitor3,
+            defaults: defaults3,
+            observeHyperMacManagers: false,
+            cameraHardwareProvider: { true }
+        )
+        mgr3.startIfEnabled()
+        for _ in 0..<5 { await Task.yield() }
+        #expect(slowChecker.requestCount == 1)
+
+        // Keep Awake turns on then off while permission prompt is still pending
+        mgr3.updateInhibitors(caffeinate: true, virtualDisplay: false)
+        mgr3.updateInhibitors(caffeinate: false, virtualDisplay: false)
+        for _ in 0..<5 { await Task.yield() }
+
+        // User grants permission -> monitor MUST transition into .monitoring (not stuck in .pausedByUser)
+        slowChecker.resolvePermission(granted: true)
+        for _ in 0..<8 { await Task.yield() }
+        #expect(mgr3.isInhibitedByHyperMac == false)
+        #expect(mgr3.snapshot.state == .monitoring)
+
+        // 4. Delayed unlock reconciled when popover opens (#73)
+        session3.isScreenLocked = true
+        session3.onSessionDidLock?()
+        #expect(mgr3.snapshot.state == .pausedScreenLocked)
+        session3.isScreenLocked = false
+        mgr3.setPopoverVisible(true)
+        #expect(mgr3.snapshot.state == .monitoring)
+    }
+
+    @Test @MainActor func fallbackLockEventsCarrySyntheticMarkerAndBypassScreenshotAndRecorder() {
+        // #64 (P0): MacOSScreenLocker fallback Cmd+Ctrl+Q must carry kHyperMacSyntheticEventMarker
+        // and pass through KeyInterceptor untouched during Screenshot mode and Shortcut Recording.
+        let events = MacOSScreenLocker.createFallbackLockEvents(source: nil, keyCode: 12)
+        #expect(events != nil)
+        guard let events else { return }
+        #expect(events.keyDown.getIntegerValueField(.eventSourceUserData) == kHyperMacSyntheticEventMarker)
+        #expect(events.keyUp.getIntegerValueField(.eventSourceUserData) == kHyperMacSyntheticEventMarker)
+
+        let savedScreenshot = gIsScreenshotActive
+        let savedEditing = gIsScreenshotEditingText
+        let savedRecording = gIsRecordingShortcut
+        defer {
+            gIsScreenshotActive = savedScreenshot
+            gIsScreenshotEditingText = savedEditing
+            gIsRecordingShortcut = savedRecording
+        }
+        let fakeProxy = OpaquePointer(bitPattern: 1)!
+
+        gIsScreenshotActive = true
+        gIsScreenshotEditingText = false
+        #expect(eventTapCallback(proxy: fakeProxy, type: .keyDown, event: events.keyDown, refcon: nil) != nil)
+        #expect(eventTapCallback(proxy: fakeProxy, type: .keyUp, event: events.keyUp, refcon: nil) != nil)
+
+        gIsScreenshotActive = false
+        gIsRecordingShortcut = true
+        #expect(eventTapCallback(proxy: fakeProxy, type: .keyDown, event: events.keyDown, refcon: nil) != nil)
+    }
+
+    @Test @MainActor func presenceMonitorSurfacesCameraAndLockFailuresInSnapshot() async {
+        // #71: Camera error or lock failure must populate snapshot.lastFailureMessage (cleared on recovery)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let monday10 = utc.date(from: DateComponents(calendar: utc, timeZone: utc.timeZone, year: 2026, month: 12, day: 28, hour: 10, minute: 0))!
+
+        let checker = MockMutableOutcomeChecker(outcome: .error("Camera disconnected"))
+        let monitor = PresenceMonitor(
+            checker: checker,
+            screenLocker: MockFailingScreenLocker(),
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: MockTimerScheduler(),
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        await monitor.start()
+        monitor.checkNow()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(monitor.snapshot.lastFailureMessage?.contains("Camera disconnected") == true)
+
+        // Lock failure also surfaces
+        checker.outcome = .absent
+        monitor.checkNow()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(monitor.snapshot.lastFailureMessage?.contains("Accessibility denied") == true)
+
+        // Successful presence check clears the failure
+        checker.outcome = .present(faceCount: 1, humanCount: 1)
+        monitor.checkNow()
+        for _ in 0..<6 { await Task.yield() }
+        #expect(monitor.snapshot.lastFailureMessage == nil)
+    }
+
+    @Test @MainActor func launchAtLoginManagerSerializesCheckAndSetEnabled() async {
+        // #60: init()'s checkSystemStatus() must never overwrite a subsequent setEnabled(true)
+        let suite = "com.opensource.hypermac.tests.login.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class SystemState: @unchecked Sendable {
+            private let lock = NSLock()
+            var registered = false
+            func set(_ v: Bool) { lock.lock(); registered = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return registered }
+        }
+        let state = SystemState()
+
+        let mgr = LaunchAtLoginManager(
+            defaults: defaults,
+            registerFn: { _ in state.set(true) },
+            unregisterFn: { state.set(false) },
+            checkStatusFn: { _ in state.get() },
+            autoCheckOnInit: true
+        )
+
+        var completionResult: Bool? = nil
+        mgr.setEnabled(true) { actual in
+            completionResult = actual
+        }
+
+        for _ in 0..<40 {
+            if completionResult != nil { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(completionResult == true)
+        #expect(mgr.isEnabled == true)
+        #expect(defaults.bool(forKey: "launch_at_login_enabled") == true)
     }
 
     @Test @MainActor func permissionsManagerNeedsCameraPublishesAndHandlesCameraLessMacs() {
@@ -185,9 +432,10 @@ struct PresenceLockIntegrationTests {
         #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/releases/download/v2.0.7/HyperMac.zip") != nil)
         #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/releases/tag/v2.0.7") != nil)
 
-        // Upstream URLs strictly rejected (#1, #12, #24, #40)
+        // Upstream URLs and path-traversal URLs strictly rejected (#1, #12, #24, #40, #61)
         #expect(UpdateManager.validatedForkURL("https://github.com/mrgoose000000-gif/HyperMac/releases/download/v2.0.8/HyperMac.zip") == nil)
         #expect(UpdateManager.validatedForkURL("https://github.com/mrgoose000000-gif/HyperMac/releases/tag/v2.0.8") == nil)
+        #expect(UpdateManager.validatedForkURL("https://github.com/ToanMobile/HyperMac/../../mrgoose000000-gif/HyperMac/releases/download/v2.0.8/HyperMac.zip") == nil)
 
         // A manifest containing an upstream download_url or html_url MUST be rejected completely (#40)
         let upstreamManifest = VersionManifest(
@@ -248,8 +496,64 @@ private final class MockTimerScheduler: TimerScheduling {
 
 @MainActor
 private final class MockActivityManager: AppActivityManaging {
-    func beginMonitoringActivity() {}
+    var beginCount = 0
+    func beginMonitoringActivity() { beginCount += 1 }
     func endMonitoringActivity() {}
+}
+
+private final class MockDelayedPermissionChecker: PresenceChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: CameraPermissionStatus = .notDetermined
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var _requestCount = 0
+
+    var requestCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _requestCount
+    }
+
+    func currentPermissionStatus() -> CameraPermissionStatus {
+        lock.lock(); defer { lock.unlock() }; return status
+    }
+
+    func requestPermission() async -> Bool {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            _requestCount += 1
+            continuation = cont
+            lock.unlock()
+        }
+    }
+
+    func resolvePermission(granted: Bool) {
+        lock.lock()
+        status = granted ? .authorized : .denied
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: granted)
+    }
+
+    func checkPresence() async -> PresenceCheckOutcome {
+        .present(faceCount: 1, humanCount: 1)
+    }
+}
+
+private final class MockMutableOutcomeChecker: PresenceChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _outcome: PresenceCheckOutcome
+    init(outcome: PresenceCheckOutcome) { _outcome = outcome }
+    var outcome: PresenceCheckOutcome {
+        get { lock.lock(); defer { lock.unlock() }; return _outcome }
+        set { lock.lock(); _outcome = newValue; lock.unlock() }
+    }
+    func currentPermissionStatus() -> CameraPermissionStatus { .authorized }
+    func requestPermission() async -> Bool { true }
+    func checkPresence() async -> PresenceCheckOutcome { outcome }
+}
+
+private struct MockFailingScreenLocker: ScreenLocking {
+    let isDryRun: Bool = false
+    func lockScreen() -> ScreenLockResult { .failed("Accessibility denied") }
 }
 
 private struct MockIdleProvider: UserInputIdleProviding {

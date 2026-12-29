@@ -46,6 +46,7 @@ public var gIsScreenshotEnabled: Bool = true
 public var gIsScreenshotActive: Bool = false
 public var gIsScreenshotEditingText: Bool = false
 public var gIsSpacePressed: Bool = false
+internal var gShortcutPerformOverride: (@MainActor (ShortcutAction) -> Void)? = nil
 private var gActiveModifierMask: CGEventFlags? = nil
 private var gCurrentTap: CFMachPort? = nil
 private var gLastSnapArrowKey: Int64 = 0
@@ -355,7 +356,14 @@ internal func eventTapCallback(
             let repeats = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             if !repeats || action.snapAction != nil {
                 let requested = action
-                DispatchQueue.main.async { ShortcutManager.shared.perform(requested) }
+                let overrideHandler = gShortcutPerformOverride
+                DispatchQueue.main.async {
+                    if let overrideHandler {
+                        overrideHandler(requested)
+                    } else {
+                        ShortcutManager.shared.perform(requested)
+                    }
+                }
             }
         }
         return nil

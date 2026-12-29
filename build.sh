@@ -13,7 +13,25 @@ graceful_quit_app() {
     if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
         return 0
     fi
-    osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit" 2>/dev/null || true
+
+    # 1. Request normal AppKit termination via NSRunningApplication.terminate() (does not require
+    #    Automation permission and triggers applicationWillTerminate on both pre-2.0.7 HyperMac and
+    #    standalone PresenceLock). Fall back to osascript if swift is unavailable.
+    if command -v swift >/dev/null 2>&1; then
+        swift -e "import AppKit; for app in NSRunningApplication.runningApplications(withBundleIdentifier: \"$bundle_id\") { _ = app.terminate() }" >/dev/null 2>&1 || true
+    else
+        osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
+    fi
+
+    # Wait up to 8s for graceful shutdown (covers FanHardware 4s helper timeout + battery/clipboard flush).
+    for _ in $(seq 1 80); do
+        if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    # 2. Escalate to SIGTERM and wait up to 3s.
     pkill -TERM -x "$proc_name" 2>/dev/null || true
     for _ in $(seq 1 30); do
         if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
@@ -21,8 +39,20 @@ graceful_quit_app() {
         fi
         sleep 0.1
     done
+
+    # 3. Last resort force kill.
     pkill -9 -x "$proc_name" 2>/dev/null || true
     sleep 0.2
+}
+
+retire_standalone_presencelock() {
+    # Remove legacy System Events login item (best-effort) and standalone bundle so reboot
+    # never relaunches a second PresenceLock process alongside HyperMac.
+    osascript -e 'tell application "System Events" to if exists (first login item whose name is "PresenceLock") then delete (every login item whose name is "PresenceLock")' >/dev/null 2>&1 || true
+    if [ -d /Applications/PresenceLock.app ]; then
+        echo "🧹 Retiring standalone /Applications/PresenceLock.app (merged into HyperMac)..."
+        rm -rf /Applications/PresenceLock.app 2>/dev/null || true
+    fi
 }
 
 # ── Step 0: Terminate existing instances gracefully ──
@@ -215,6 +245,7 @@ if ! mv "${STAGE}" /Applications/HyperMac.app; then
     exit 1
 fi
 rm -rf /Applications/DisplayControl.app 2>/dev/null || true
+retire_standalone_presencelock
 
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."

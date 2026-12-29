@@ -62,8 +62,8 @@ public struct PresenceLockCardView: View {
                 .labelsHidden()
             }
 
-            // Camera Permission warning banner when enabled & missing
-            if manager.isFeatureEnabled && manager.snapshot.state == .permissionRequired {
+            // Camera Permission warning banner when enabled, camera hardware exists, and missing
+            if manager.isFeatureEnabled && manager.hasCameraHardware && manager.snapshot.state == .permissionRequired {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "camera.fill")
                         .font(.system(size: FS.caption, weight: .semibold))
@@ -99,7 +99,7 @@ public struct PresenceLockCardView: View {
                             .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
 
                         Button {
                             manager.checkNow()
@@ -108,12 +108,17 @@ public struct PresenceLockCardView: View {
                                 .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
 
                         Spacer()
 
                         if manager.snapshot.autoLockCount > 0 {
-                            Text(tr("Đã khóa: \(manager.snapshot.autoLockCount)", "Locks: \(manager.snapshot.autoLockCount)"))
+                            let count = manager.snapshot.autoLockCount
+                            Text(
+                                manager.snapshot.isDryRun
+                                    ? tr("Khóa thử: \(count)", "Dry-run: \(count)")
+                                    : tr("Đã khóa: \(count)", "Locks: \(count)")
+                            )
                                 .font(.system(size: FS.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -284,9 +289,19 @@ public struct PresenceLockCardView: View {
         }
     }
 
+    private var hasActiveFailure: Bool {
+        manager.isFeatureEnabled
+            && manager.hasCameraHardware
+            && !manager.isInhibitedByHyperMac
+            && manager.snapshot.state == .monitoring
+            && manager.snapshot.lastFailureMessage != nil
+    }
+
     private var headerIconName: String {
         guard manager.isFeatureEnabled else { return "lock.slash" }
+        if !manager.hasCameraHardware { return "video.slash" }
         if manager.isInhibitedByHyperMac { return "cup.and.saucer.fill" }
+        if hasActiveFailure { return "exclamationmark.triangle.fill" }
         switch manager.snapshot.state {
         case .monitoring, .checking: return "lock.shield.fill"
         case .pausedOutsideSchedule: return "clock.badge.checkmark"
@@ -298,7 +313,8 @@ public struct PresenceLockCardView: View {
 
     private var headerIconColor: Color {
         guard manager.isFeatureEnabled else { return .secondary }
-        if manager.isInhibitedByHyperMac { return Tone.warn }
+        if !manager.hasCameraHardware { return .secondary }
+        if manager.isInhibitedByHyperMac || hasActiveFailure { return Tone.warn }
         switch manager.snapshot.state {
         case .monitoring, .checking: return Color.accentColor
         case .permissionRequired: return Tone.warn
@@ -310,12 +326,21 @@ public struct PresenceLockCardView: View {
         guard manager.isFeatureEnabled else {
             return tr("Đang tắt · Tự khóa khi rời khỏi máy", "Disabled · Auto-lock when stepping away")
         }
+        if !manager.hasCameraHardware {
+            return tr("Không phát hiện camera trên máy Mac này", "No camera detected on this Mac")
+        }
         if let reason = manager.inhibitReason {
             return reason
+        }
+        if hasActiveFailure, let failure = manager.snapshot.lastFailureMessage {
+            return failure
         }
         let scheduleSummary = manager.snapshot.activeSchedule.displaySummary
         switch manager.snapshot.state {
         case .monitoring:
+            if manager.snapshot.isDryRun {
+                return tr("Đang giám sát (Dry-run, \(Int(manager.snapshot.checkIntervalSeconds))s) · \(scheduleSummary)", "Monitoring (Dry-run, \(Int(manager.snapshot.checkIntervalSeconds))s) · \(scheduleSummary)")
+            }
             return tr("Đang giám sát (\(Int(manager.snapshot.checkIntervalSeconds))s) · \(scheduleSummary)", "Monitoring (\(Int(manager.snapshot.checkIntervalSeconds))s) · \(scheduleSummary)")
         case .checking:
             return tr("Đang kiểm tra camera…", "Checking camera…")
@@ -334,7 +359,8 @@ public struct PresenceLockCardView: View {
 
     private var subtitleColor: Color {
         guard manager.isFeatureEnabled else { return .secondary }
-        if manager.isInhibitedByHyperMac || manager.snapshot.state == .permissionRequired {
+        if !manager.hasCameraHardware { return .secondary }
+        if manager.isInhibitedByHyperMac || hasActiveFailure || manager.snapshot.state == .permissionRequired {
             return Tone.warn
         }
         if manager.snapshot.state == .monitoring || manager.snapshot.state == .checking {

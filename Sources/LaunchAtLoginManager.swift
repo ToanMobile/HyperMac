@@ -8,49 +8,123 @@ public class LaunchAtLoginManager: ObservableObject {
 
     @Published public var isEnabled: Bool = false
 
-    private init() {
-        // Read cached preference first for instant UI response
-        if UserDefaults.standard.object(forKey: "launch_at_login_enabled") != nil {
-            self.isEnabled = UserDefaults.standard.bool(forKey: "launch_at_login_enabled")
-        }
-        // Check actual system state in background
-        checkSystemStatus()
+    private let queue = DispatchQueue(label: "com.opensource.hypermac.launch-at-login")
+    private let defaults: UserDefaults
+    private let registerFn: @Sendable (String) -> Void
+    private let unregisterFn: @Sendable () -> Void
+    private let checkStatusFn: @Sendable (String) -> Bool
+    private let appPathProvider: @Sendable () -> String
+    private var operationGeneration: UInt64 = 0
+
+    private convenience init() {
+        self.init(
+            defaults: .standard,
+            registerFn: { Self.registerLaunchAtLogin(appPath: $0) },
+            unregisterFn: { Self.unregisterLaunchAtLogin() },
+            checkStatusFn: { Self.isSystemLaunchAtLoginActive(appPath: $0) },
+            appPathProvider: { Self.currentAppPath },
+            autoCheckOnInit: true
+        )
     }
 
-    public func setEnabled(_ enabled: Bool) {
+    internal init(
+        defaults: UserDefaults,
+        registerFn: @escaping @Sendable (String) -> Void,
+        unregisterFn: @escaping @Sendable () -> Void,
+        checkStatusFn: @escaping @Sendable (String) -> Bool,
+        appPathProvider: @escaping @Sendable () -> String = { "/Applications/HyperMac.app" },
+        autoCheckOnInit: Bool = true
+    ) {
+        self.defaults = defaults
+        self.registerFn = registerFn
+        self.unregisterFn = unregisterFn
+        self.checkStatusFn = checkStatusFn
+        self.appPathProvider = appPathProvider
+        if defaults.object(forKey: "launch_at_login_enabled") != nil {
+            self.isEnabled = defaults.bool(forKey: "launch_at_login_enabled")
+        }
+        if autoCheckOnInit {
+            checkSystemStatus()
+        }
+    }
+
+    public func setEnabled(_ enabled: Bool, completion: (@MainActor (Bool) -> Void)? = nil) {
+        operationGeneration &+= 1
+        let gen = operationGeneration
         self.isEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "launch_at_login_enabled")
+        defaults.set(enabled, forKey: "launch_at_login_enabled")
 
-        let appPath = Self.currentAppPath
+        let appPath = appPathProvider()
+        let registerFn = self.registerFn
+        let unregisterFn = self.unregisterFn
+        let checkStatusFn = self.checkStatusFn
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        queue.async { [weak self] in
             if enabled {
-                Self.registerLaunchAtLogin(appPath: appPath)
+                registerFn(appPath)
             } else {
-                Self.unregisterLaunchAtLogin()
+                unregisterFn()
             }
 
-            // Verify final status
-            let actualStatus = Self.isSystemLaunchAtLoginActive(appPath: appPath)
+            let actualStatus = checkStatusFn(appPath)
             DispatchQueue.main.async {
-                self?.isEnabled = actualStatus
-                UserDefaults.standard.set(actualStatus, forKey: "launch_at_login_enabled")
+                guard let self else {
+                    completion?(actualStatus)
+                    return
+                }
+                if self.operationGeneration == gen {
+                    self.isEnabled = actualStatus
+                    self.defaults.set(actualStatus, forKey: "launch_at_login_enabled")
+                }
+                completion?(actualStatus)
             }
         }
     }
 
     public func checkSystemStatus() {
-        let appPath = Self.currentAppPath
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let active = Self.isSystemLaunchAtLoginActive(appPath: appPath)
+        let gen = operationGeneration
+        let appPath = appPathProvider()
+        let checkStatusFn = self.checkStatusFn
+
+        queue.async { [weak self] in
+            let active = checkStatusFn(appPath)
             DispatchQueue.main.async {
-                self?.isEnabled = active
-                UserDefaults.standard.set(active, forKey: "launch_at_login_enabled")
+                guard let self, self.operationGeneration == gen else { return }
+                self.isEnabled = active
+                self.defaults.set(active, forKey: "launch_at_login_enabled")
             }
         }
     }
 
-    private static var currentAppPath: String {
+    /// Queries whether a legacy standalone login item (e.g. `"PresenceLock"`) is registered in System Events.
+    /// Returns `nil` when System Events cannot be queried (e.g. Automation permission denied).
+    nonisolated public static func isLegacyLoginItemActive(name: String) -> Bool? {
+        let script = """
+        tell application "System Events"
+            return exists (first login item whose name is "\(name)")
+        end tell
+        """
+        guard let result = runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        if result == "true" { return true }
+        if result == "false" { return false }
+        return nil
+    }
+
+    /// Best-effort removal of a legacy standalone login item (e.g. `"PresenceLock"`) after HyperMac takes over.
+    nonisolated public static func removeLegacyLoginItem(name: String) {
+        let script = """
+        tell application "System Events"
+            if exists (first login item whose name is "\(name)") then
+                delete (every login item whose name is "\(name)")
+            end if
+        end tell
+        """
+        runAppleScript(script)
+    }
+
+    nonisolated private static var currentAppPath: String {
         let path = Bundle.main.bundleURL.path
         if path.hasSuffix(".app") {
             return path
