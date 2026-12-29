@@ -141,6 +141,7 @@ public final class PresenceMonitor {
         guard state != .monitoring, state != .checking else {
             return
         }
+        if case .pausedScreenLocked = state, hasUnconfirmedLockAttempt { return }
 
         let status = checker.currentPermissionStatus()
         switch status {

@@ -116,6 +116,7 @@ public final class PresenceLockManager: ObservableObject {
             scheduleStore: scheduleStore
         )
 
+        let isVerifiedAppBundle = Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier == "com.opensource.hypermac"
         self.init(
             monitor: monitor,
             defaults: .standard,
@@ -124,7 +125,7 @@ public final class PresenceLockManager: ObservableObject {
             onFeatureToggleRefreshPermissions: {
                 PermissionsManager.shared.refreshStatus()
             },
-            shouldPerformLegacyMigration: !isPreview && !isTesting,
+            shouldPerformLegacyMigration: !isPreview && !isTesting && !isDryRun && isVerifiedAppBundle,
             intervalStoreForReload: intervalStore,
             scheduleStoreForReload: scheduleStore
         )
@@ -401,9 +402,9 @@ public final class PresenceLockManager: ObservableObject {
         hasCameraHardware = nowHasCamera
         if changed {
             onFeatureToggleRefreshPermissions()
-        }
-        if isStarted {
-            reconcileMonitorState()
+            if isStarted {
+                reconcileMonitorState()
+            }
         }
     }
 
@@ -484,6 +485,7 @@ public final class PresenceLockManager: ObservableObject {
             self.reconcileMonitorState()
 
             // 3. Query System Events off the main thread for EVERY verified candidate path.
+            let preQueryLoginGen = LaunchAtLoginManager.shared.currentGeneration
             let candidates = PresenceLockMigration.verifiedLegacyBundlePaths(extraPaths: extraPaths)
             let precheckedStatuses: [String: Bool?]
             if !candidates.isEmpty {
@@ -504,7 +506,6 @@ public final class PresenceLockManager: ObservableObject {
             // 4. Refresh authoritative HyperMac login status AFTER System Events completes so any
             //    toggle the user made while Automation was pending is respected.
             let hyperMacLoginEnabled = await LaunchAtLoginManager.shared.refreshSystemStatus()
-            let observedLoginGen = LaunchAtLoginManager.shared.currentGeneration
             guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
 
             let migration = PresenceLockMigration.migrateIfNeeded(
@@ -521,11 +522,13 @@ public final class PresenceLockManager: ObservableObject {
                 self.pendingConfirmationLegacyBundlePaths = allPaths
                 self.needsLaunchAtLoginConfirmation = true
             } else if migration.shouldEnableLaunchAtLogin {
-                guard LaunchAtLoginManager.shared.currentGeneration == observedLoginGen else { return }
+                guard LaunchAtLoginManager.shared.currentGeneration == preQueryLoginGen else { return }
                 LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
                     guard let self, succeeded else { return }
+                    let postGen = LaunchAtLoginManager.shared.currentGeneration
                     Task { @MainActor [weak self] in
-                        await self?.retireLegacyPathsSafely(
+                        guard let self, LaunchAtLoginManager.shared.currentGeneration == postGen else { return }
+                        await self.retireLegacyPathsSafely(
                             loginItemPaths: loginPaths,
                             bundlePaths: allPaths,
                             expectedGeneration: migGen,
@@ -551,18 +554,19 @@ public final class PresenceLockManager: ObservableObject {
     /// Revalidates `isStarted`, `migrationGeneration`, and standalone liveness on MainActor AND
     /// immediately inside the utility-queue closure before each destructive step (login-item removal
     /// and verified bundle Trash) so a late relaunch during queue scheduling cannot be trashed.
+    @discardableResult
     private func retireLegacyPathsSafely(
         loginItemPaths: [String],
         bundlePaths: [String],
         expectedGeneration: UInt64,
         markCompleteIfNoIndeterminate: Bool
-    ) async {
+    ) async -> Bool {
         let guardState = retirementGuard
         for path in loginItemPaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
                   !isBlockedByRunningStandalone,
-                  !hasRunningStandaloneProvider() else { return }
+                  !hasRunningStandaloneProvider() else { return false }
             let removed: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
                     guard guardState.canRetire(expectedGeneration: expectedGeneration),
@@ -575,14 +579,14 @@ public final class PresenceLockManager: ObservableObject {
                     cont.resume(returning: LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: path))
                 }
             }
-            guard removed else { return }
+            guard removed else { return false }
         }
         var allRetired = true
         for path in bundlePaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
                   !isBlockedByRunningStandalone,
-                  !hasRunningStandaloneProvider() else { return }
+                  !hasRunningStandaloneProvider() else { return false }
             let retired: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
                     guard guardState.canRetire(expectedGeneration: expectedGeneration),
@@ -606,8 +610,9 @@ public final class PresenceLockManager: ObservableObject {
               isStarted,
               migrationGeneration == expectedGeneration,
               !isBlockedByRunningStandalone,
-              !hasRunningStandaloneProvider() else { return }
+              !hasRunningStandaloneProvider() else { return allRetired }
         PresenceLockMigration.markLoginMigrationCompleted(in: defaults)
+        return true
     }
 
     /// User confirmed enabling HyperMac Launch at Login to replace an SMAppService-only standalone app.
@@ -618,14 +623,13 @@ public final class PresenceLockManager: ObservableObject {
         let paths = pendingConfirmationLegacyBundlePaths
         needsLaunchAtLoginConfirmation = false
         LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
-            guard let self, succeeded, self.migrationGeneration == migGen else { return }
+            guard let self, self.migrationGeneration == migGen else { return }
+            if !succeeded { if !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }; return }
+            let postGen = LaunchAtLoginManager.shared.currentGeneration
             Task { @MainActor [weak self] in
-                await self?.retireLegacyPathsSafely(
-                    loginItemPaths: [],
-                    bundlePaths: paths,
-                    expectedGeneration: migGen,
-                    markCompleteIfNoIndeterminate: true
-                )
+                guard let self, LaunchAtLoginManager.shared.currentGeneration == postGen else { return }
+                let ok = await self.retireLegacyPathsSafely(loginItemPaths: [], bundlePaths: paths, expectedGeneration: migGen, markCompleteIfNoIndeterminate: true)
+                if !ok && self.migrationGeneration == migGen && !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }
             }
         }
     }
@@ -638,12 +642,9 @@ public final class PresenceLockManager: ObservableObject {
         let paths = pendingConfirmationLegacyBundlePaths
         needsLaunchAtLoginConfirmation = false
         Task { @MainActor [weak self] in
-            await self?.retireLegacyPathsSafely(
-                loginItemPaths: [],
-                bundlePaths: paths,
-                expectedGeneration: migGen,
-                markCompleteIfNoIndeterminate: true
-            )
+            guard let self else { return }
+            let ok = await self.retireLegacyPathsSafely(loginItemPaths: [], bundlePaths: paths, expectedGeneration: migGen, markCompleteIfNoIndeterminate: true)
+            if !ok && self.migrationGeneration == migGen && !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }
         }
     }
 

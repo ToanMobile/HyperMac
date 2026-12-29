@@ -261,20 +261,23 @@ guard let id = ProcessInfo.processInfo.environment["TARGET_BUNDLE_ID"] else { ex
 for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) where !app.isTerminated {
     if let path = app.bundleURL?.path, !path.isEmpty { print(path) }
 }
-' 2>/dev/null || true
+'
 }
 
+PRESENCELOCK_RUNNING_RAW="$(list_running_bundle_paths "com.local.PresenceLock")"
 PRESENCELOCK_RUNNING_PATHS=()
-while IFS= read -r p; do [ -n "$p" ] && PRESENCELOCK_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "com.local.PresenceLock")
+while IFS= read -r p; do [ -n "$p" ] && PRESENCELOCK_RUNNING_PATHS+=("$p"); done <<< "$PRESENCELOCK_RUNNING_RAW"
+HYPERMAC_RUNNING_RAW="$(list_running_bundle_paths "com.opensource.hypermac")"
 HYPERMAC_RUNNING_PATHS=()
-while IFS= read -r p; do [ -n "$p" ] && HYPERMAC_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "com.opensource.hypermac")
+while IFS= read -r p; do [ -n "$p" ] && HYPERMAC_RUNNING_PATHS+=("$p"); done <<< "$HYPERMAC_RUNNING_RAW"
 DC_RUNNING_PATHS=()
 DC_ID=""
 REMOVE_LEGACY_DISPLAYCONTROL=false
 if [ -d /Applications/DisplayControl.app ]; then
     DC_ID="$(read_bundle_id /Applications/DisplayControl.app)"
     if [ "$DC_ID" = "com.local.DisplayControl" ]; then
-        while IFS= read -r p; do [ -n "$p" ] && DC_RUNNING_PATHS+=("$p"); done < <(list_running_bundle_paths "$DC_ID")
+        DC_RUNNING_RAW="$(list_running_bundle_paths "$DC_ID")"
+        while IFS= read -r p; do [ -n "$p" ] && DC_RUNNING_PATHS+=("$p"); done <<< "$DC_RUNNING_RAW"
         REMOVE_LEGACY_DISPLAYCONTROL=true
     elif [ "$DC_ID" = "com.opensource.hypermac" ]; then
         REMOVE_LEGACY_DISPLAYCONTROL=true
@@ -299,6 +302,8 @@ cleanup_on_install_failure() {
             rm -rf /Applications/HyperMac.app 2>/dev/null || true
         fi
         mv "${BACKUP}" /Applications/HyperMac.app 2>/dev/null || true
+    elif [ "$SWAP_DONE" = "true" ]; then
+        rm -rf /Applications/HyperMac.app 2>/dev/null || true
     fi
     if [ "$HYPERMAC_STOPPED" = "true" ]; then
         for p in "${HYPERMAC_RUNNING_PATHS[@]}"; do
@@ -320,7 +325,10 @@ trap cleanup_on_install_failure EXIT
 
 # Persist any custom-path standalone PresenceLock paths for HyperMac's post-install migration.
 if [ "${#PRESENCELOCK_RUNNING_PATHS[@]}" -gt 0 ]; then
-    defaults write com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 -array "${PRESENCELOCK_RUNNING_PATHS[@]}" 2>/dev/null || true
+    MERGED_PL_PATHS=()
+    while IFS= read -r existing; do [ -n "$existing" ] && MERGED_PL_PATHS+=("$existing"); done < <(defaults read com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 2>/dev/null | sed -n 's/^[[:space:]]*"\?\([^",()]*\)"\?,\{0,1\}$/\1/p' || true)
+    MERGED_PL_PATHS+=("${PRESENCELOCK_RUNNING_PATHS[@]}")
+    defaults write com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 -array "${MERGED_PL_PATHS[@]}"
 fi
 
 # Stage copy BEFORE shutting down running apps so an unwritable /Applications or low disk space
@@ -329,18 +337,9 @@ rm -rf "${STAGE}" "${BACKUP}"
 cp -R "${APP_DIR}" "${STAGE}"
 
 # Quit PresenceLock first, then legacy DisplayControl (only if distinct bundle ID), then HyperMac last.
-if [ "${#PRESENCELOCK_RUNNING_PATHS[@]}" -gt 0 ]; then
-    graceful_quit_app "com.local.PresenceLock"
-    PRESENCELOCK_STOPPED=true
-fi
-if [ "$DC_ID" = "com.local.DisplayControl" ] && [ "${#DC_RUNNING_PATHS[@]}" -gt 0 ]; then
-    graceful_quit_app "$DC_ID"
-    DC_STOPPED=true
-fi
-if [ "${#HYPERMAC_RUNNING_PATHS[@]}" -gt 0 ]; then
-    graceful_quit_app "com.opensource.hypermac"
-    HYPERMAC_STOPPED=true
-fi
+PRESENCELOCK_STOPPED=true; graceful_quit_app "com.local.PresenceLock"
+if [ "$DC_ID" = "com.local.DisplayControl" ]; then DC_STOPPED=true; graceful_quit_app "$DC_ID"; fi
+HYPERMAC_STOPPED=true; graceful_quit_app "com.opensource.hypermac"
 
 if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     mv /Applications/HyperMac.app "${BACKUP}"

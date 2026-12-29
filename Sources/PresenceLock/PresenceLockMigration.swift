@@ -222,6 +222,10 @@ public enum PresenceLockMigration {
             }
         }
 
+        if anyIndeterminate {
+            targetDefaults.set(false, forKey: loginMigratedFlagKey)
+        }
+
         if !activeLoginPaths.isEmpty {
             return PresenceLockMigrationResult(
                 didMigrateSettings: migratedAny,

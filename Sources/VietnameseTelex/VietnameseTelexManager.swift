@@ -196,12 +196,16 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     internal static func extractWebAreaURL<Node>(
         startingAt start: Node,
         maxHops: Int = 64,
+        deadline: CFAbsoluteTime? = nil,
         roleOf: (Node) -> (role: String?, ok: Bool),
         urlOf: (Node) -> (url: URL?, ok: Bool),
         parentOf: (Node) -> (parent: Node?, ok: Bool)
     ) -> (url: URL?, traversalComplete: Bool) {
         var current = start
         for _ in 0...maxHops {
+            if let deadline, CFAbsoluteTimeGetCurrent() >= deadline {
+                return (nil, false)
+            }
             let roleResult = roleOf(current)
             if !roleResult.ok {
                 return (nil, false)
@@ -303,7 +307,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             session.resetContext()
             modifierDetector.cancel()
             activeFocusIdentity = nil
-            cachedTarget = nil
+            if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
             clearedHandler = onSecureInputCleared
             activityHandler = checkActivityTransitionLocked()
         }
@@ -384,7 +388,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             session.resetContext()
             modifierDetector.cancel()
             activeFocusIdentity = nil
-            cachedTarget = nil
+            if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
             clearedHandler = onSecureInputCleared
         }
         let activeFeature = session.config.isFeatureEnabled && session.config.toggleHotkeyEnabled
@@ -393,13 +397,15 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             if !hasInputSourceConflict && !hasExternalAppConflict {
                 shouldToggle = true
                 toggleHandler = onToggleVietnamese
-                session.resetContext()
+                var nextConfig = session.config; nextConfig.isVietnameseEnabled.toggle(); session.updateConfig(nextConfig)
                 activeFocusIdentity = nil
-                cachedTarget = nil
+                if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
             }
         }
         if modifierDetector.armed {
-            _lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - _lastActivityTimestamp > 4.5 { lastReportedActivity = false }
+            _lastActivityTimestamp = now
         }
         activityHandler = checkActivityTransitionLocked()
         lock.unlock()
@@ -502,7 +508,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 ? provider?(resolvedIdentity)
                 : readTextBeforeCaret(identity: resolvedIdentity)
             lock.lock()
-            if let beforeCaret, !beforeCaret.hasSuffix(expectedSuffix) {
+            if let beforeCaret, !beforeCaret.replacingOccurrences(of: "\u{00A0}", with: " ").hasSuffix(expectedSuffix) {
                 elementChangedForBoundary = true
             }
         }
@@ -517,12 +523,12 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
 
         if let curr = resolvedIdentity {
             activeFocusIdentity = curr
-        } else if session.isEmpty && !session.hasPendingReopenOrUndo {
-            activeFocusIdentity = nil
         }
 
         if !session.isEmpty || session.hasPendingReopenOrUndo || modifierDetector.armed {
-            _lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - _lastActivityTimestamp > 4.5 { lastReportedActivity = false }
+            _lastActivityTimestamp = now
         }
         activityHandler = checkActivityTransitionLocked()
         lock.unlock()
@@ -602,7 +608,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             session.resetContext()
             modifierDetector.cancel()
             activeFocusIdentity = nil
-            cachedTarget = nil
+            if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
             clearedHandler = onSecureInputCleared
         }
         let eligible = session.config.isFeatureEnabled
@@ -662,6 +668,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         case .consume:
             return nil
         case .replace(let backspaces, let insert, let repostOriginalKey):
+            if keyCode == 51, backspaces == 1, insert.isEmpty, !repostOriginalKey {
+                return pass
+            }
             emitReplacement(
                 proxy: proxy,
                 backspaces: backspaces,
@@ -789,6 +798,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         Self.extractWebAreaURL(
             startingAt: element,
             maxHops: Self.maxWebAreaParentHops,
+            deadline: CFAbsoluteTimeGetCurrent() + 0.035,
             roleOf: { node in
                 AXUIElementSetMessagingTimeout(node, 0.03)
                 var roleRef: CFTypeRef?
@@ -807,11 +817,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 let err = AXUIElementCopyAttributeValue(node, "AXURL" as CFString, &urlRef)
                 if err == .success {
                     if let url = urlRef as? URL { return (url, true) }
-                    if let str = urlRef as? String { return (URL(string: str), true) }
-                    return (nil, true)
-                }
-                if err == .attributeUnsupported || err == .noValue {
-                    return (nil, true)
+                    if let str = urlRef as? String, let parsed = URL(string: str) { return (parsed, true) }
                 }
                 return (nil, false)
             },
@@ -1119,16 +1125,11 @@ public final class VietnameseTelexManager: ObservableObject {
     private func updateSecureInputPollingTimer() {
         // Lightweight 0.5s Secure-Input-only poll runs while the popover is open, Secure Input is
         // active, or a composition / armed ⌃⇧ tap is active — without ever erasing a paused word.
-        let shouldPoll: Bool
-        if isPopoverOpen {
-            shouldPoll = true
-        } else if case .secureInputBlocked = status {
-            shouldPoll = true
-        } else if config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap {
-            shouldPoll = true
-        } else {
-            shouldPoll = false
-        }
+        let now = Date().timeIntervalSinceReferenceDate
+        let isBlocked = { if case .secureInputBlocked = self.status { return true }; return false }()
+        let recentlyActive = config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap && (now - bridge.lastActivityTimestamp <= 5.0)
+        if !isPopoverOpen && !isBlocked && recentlyActive && (secureInputPIDProvider() != nil) { refreshStatus(); return }
+        let shouldPoll = isPopoverOpen || isBlocked || recentlyActive
 
         if shouldPoll {
             guard secureInputTimer == nil else { return }
@@ -1137,8 +1138,9 @@ public final class VietnameseTelexManager: ObservableObject {
                     guard let self else { return }
                     if self.isPopoverOpen { self.refreshStatus(); return }
                     let blocked = { if case .secureInputBlocked = self.status { return true }; return false }()
-                    if (self.secureInputPIDProvider() != nil) != blocked {
-                        self.refreshStatus()
+                    if (self.secureInputPIDProvider() != nil) != blocked { self.refreshStatus(); return }
+                    if !blocked && (Date().timeIntervalSinceReferenceDate - self.bridge.lastActivityTimestamp > 5.0) {
+                        self.secureInputTimer?.invalidate(); self.secureInputTimer = nil
                     }
                 }
             }
