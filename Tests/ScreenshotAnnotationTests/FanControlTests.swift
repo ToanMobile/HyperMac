@@ -391,7 +391,7 @@ struct FanControlTests {
         #expect(hw.channels().map(\.target) == [6000, 7000])
         let writesAfterBoost = hw.events.filter { $0.hasPrefix("set/") }.count
         manager.poll()
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await wait { !manager.isPollInFlight && !manager.isBusy }
         #expect(hw.events.filter { $0.hasPrefix("set/") }.count == writesAfterBoost)
 
         // 2b. Single 105°C spike returns to System, and recovering to 93°C re-engages Auto-Boost (#328)
@@ -435,13 +435,13 @@ struct FanControlTests {
         manager.selectSystem()
         try await wait { manager.mode == .system && !manager.isBusy }
         manager.poll()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await wait { !manager.isPollInFlight && !manager.isBusy }
         #expect(manager.mode == .system) // stayed in System!
 
         // Cooled to 84°C clears suppression -> next spike to 93°C boosts again
         hw.peak = 84
         manager.poll()
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await wait { !manager.isPollInFlight && !manager.isBusy }
         hw.peak = 93
         manager.poll()
         try await wait { manager.mode == .thermalBoost && !manager.isBusy }
@@ -559,7 +559,7 @@ struct FanControlTests {
         for jitter in [7012.0, 7003.0, 7017.0, 7009.0, 7023.0, 7016.0] {
             m4.changeTelemetry(actual: jitter)
             m4Mgr.poll()
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await wait { !m4Mgr.isPollInFlight && !m4Mgr.isBusy }
         }
         #expect(m4.events.filter { $0.hasPrefix("set/") }.count == steadyWrites)
         #expect(m4Mgr.mode == .thermalBoost)
@@ -644,7 +644,7 @@ struct FanControlTests {
         try await wait { mgr.mode == .medium && !mgr.isBusy }
         hw.peak = 78 // <= 85°C clears suppression even in Medium!
         mgr.poll()
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await wait { !mgr.isPollInFlight && !mgr.isBusy }
         hw.peak = 94
         mgr.poll()
         try await wait { mgr.mode == .thermalBoost && !mgr.isBusy }

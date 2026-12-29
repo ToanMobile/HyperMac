@@ -83,6 +83,7 @@ public final class FanManager: ObservableObject {
     private var appliedTargets: [Int: Int] = [:]
     private var overriddenFanIDs: Set<Int> = []
     private var confirmedAutoFanIDs: Set<Int> = []
+    private var expectedRestoreFanIDs: Set<Int> = []
     private var preBoostResumeMode: BaseMode?
     private var preBoostResumeBackoffUntil: TimeInterval = 0
     private var preBoostResumeRetriesRemaining = 3
@@ -234,7 +235,7 @@ public final class FanManager: ObservableObject {
             let boostActiveOrPending = (mode == .thermalBoost && !isBusy && pendingDesiredMode == nil) || pendingDesiredMode == .thermalBoost
             if boostActiveOrPending {
                 if !restorePreBoostState(channels: channels, sample: nil) {
-                    selectSystemInternal(userInitiated: false, preservePreBoostMode: !isHelperReady && hasPendingPreBoostResume)
+                    selectSystemInternal(userInitiated: false, preservePreBoostMode: hasPendingPreBoostResume)
                 }
             } else {
                 if pendingDesiredMode == nil && mode != .system && mode != .unknown && !isBusy {
@@ -311,6 +312,8 @@ public final class FanManager: ObservableObject {
 
     private func capturePreBoostModeIfNeeded() {
         guard preBoostResumeMode == nil else { return }
+        preBoostResumeRetriesRemaining = 3
+        preBoostResumeBackoffUntil = 0
         switch mode {
         case .system, .unknown, .thermalBoost:
             preBoostResumeMode = .system
@@ -367,13 +370,20 @@ public final class FanManager: ObservableObject {
         channels list: [FanChannel],
         sample: FanThermalSample,
         extraEntryFloor: [Int: Int] = [:],
-        applyCurveHysteresis: Bool = true
+        applyCurveHysteresis: Bool = true,
+        updateHotFloorLatch: Bool = true
     ) -> (map: [Int: Int], curvePercent: Double?)? {
         guard !list.isEmpty, list.allSatisfy(\.hasValidRange) else { return nil }
-        if sample.peak >= FanControlCore.lowSpeedMaxSafeTempC {
-            hotFloorLatched = true
-        } else if sample.peak <= FanControlCore.hotFloorReleaseTempC {
-            hotFloorLatched = false
+        let effectiveHotFloor: Bool
+        if updateHotFloorLatch {
+            if sample.peak >= FanControlCore.lowSpeedMaxSafeTempC {
+                hotFloorLatched = true
+            } else if sample.peak <= FanControlCore.hotFloorReleaseTempC {
+                hotFloorLatched = false
+            }
+            effectiveHotFloor = hotFloorLatched
+        } else {
+            effectiveHotFloor = hotFloorLatched || sample.peak >= FanControlCore.lowSpeedMaxSafeTempC
         }
         let underlying: (targets: [Int], curvePercent: Double?)?
         if let base = preBoostResumeMode, base != .system {
@@ -385,7 +395,7 @@ public final class FanManager: ObservableObject {
         var map: [Int: Int] = [:]
         for (idx, ch) in list.enumerated() {
             var desired = thermalBoostConfig.targetRPM
-            if hotFloorLatched {
+            if effectiveHotFloor {
                 desired = max(desired, ch.maximum * 0.80)
             }
             if let underlying, idx < underlying.targets.count {
@@ -679,10 +689,6 @@ public final class FanManager: ObservableObject {
         isBusy = true
         errorMessage = nil
         hasTransientSafetyWarning = false
-        if desired == .thermalBoost {
-            preBoostResumeRetriesRemaining = 3
-            preBoostResumeBackoffUntil = 0
-        }
         syncPolling()
         let enforceHotFloor = (desired == .thermalBoost)
         final class BoostAdjustmentBox: @unchecked Sendable {
@@ -771,6 +777,9 @@ public final class FanManager: ObservableObject {
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
                         if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
+                        if desired == .thermalBoost {
+                            self.thermalBoostWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
+                        }
                         if hadActiveOverride {
                             self.safetyTripped = true
                             self.safetyTripCause = .missingSensor
@@ -784,6 +793,9 @@ public final class FanManager: ObservableObject {
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
                         if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
+                        if desired == .thermalBoost {
+                            self.thermalBoostWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
+                        }
                         if hadActiveOverride {
                             self.safetyTripped = true
                             self.safetyTripCause = .overheating
@@ -848,7 +860,11 @@ public final class FanManager: ObservableObject {
             overriddenFanIDs.subtract(confirmedIDs)
             if confirmedIDs.isEmpty { overriddenFanIDs = [] }
             confirmedAutoFanIDs.formUnion(confirmedIDs)
-            if overriddenFanIDs.isEmpty { pendingStartupRestore = false }
+            if overriddenFanIDs.isEmpty && expectedRestoreFanIDs.isSubset(of: confirmedAutoFanIDs) {
+                pendingStartupRestore = false
+                expectedRestoreFanIDs = []
+                if isHelperReady { helperProbeRetriesRemaining = 0 }
+            }
             if !safetyTripped { errorMessage = nil; hasTransientSafetyWarning = false }
         } else {
             overriddenFanIDs.formUnion(confirmedIDs)
@@ -892,7 +908,11 @@ public final class FanManager: ObservableObject {
                     let ready = version >= PrivilegedHelper.requiredFanVersion
                     if ready {
                         self.wasHelperReady = true
-                        self.helperProbeRetriesRemaining = 0
+                        if self.expectedRestoreFanIDs.isSubset(of: Set(list.map(\.id))) {
+                            self.helperProbeRetriesRemaining = 0
+                        } else {
+                            self.helperProbeRetryAt = ProcessInfo.processInfo.systemUptime + 10
+                        }
                     } else if self.isHelperReady || self.wasHelperReady || core.hardware.isHelperBinaryPresent {
                         // Transient helperVersion()==0 failure: keep bounded background retry (#392, #395, #407).
                         if self.helperProbeRetriesRemaining == 0 && (self.isHelperReady || self.wasHelperReady) {
@@ -910,14 +930,20 @@ public final class FanManager: ObservableObject {
                 }
                 if skippedUnownedNoHelperRestore {
                     self.confirmedAutoFanIDs.formUnion(list.filter { $0.manual == false }.map(\.id))
-                    if self.wasHelperReady || core.hardware.isHelperBinaryPresent {
+                    let allConfirmedAuto = !list.isEmpty && list.allSatisfy { $0.manual == false }
+                        && self.expectedRestoreFanIDs.isSubset(of: self.confirmedAutoFanIDs)
+                    if (self.wasHelperReady || core.hardware.isHelperBinaryPresent) && !allConfirmedAuto {
                         self.pendingStartupRestore = true
                     } else {
                         self.pendingStartupRestore = false
-                        self.helperProbeRetriesRemaining = 0
+                        self.expectedRestoreFanIDs = []
+                        if !self.wasHelperReady && !core.hardware.isHelperBinaryPresent {
+                            self.helperProbeRetriesRemaining = 0
+                        }
                     }
                 } else if restore && list.isEmpty && !self.wasHelperReady && !core.hardware.isHelperBinaryPresent {
                     self.pendingStartupRestore = false
+                    self.expectedRestoreFanIDs = []
                     self.helperProbeRetriesRemaining = 0
                 }
                 if let confirmed { self.finishRestore(confirmed, confirmedIDs: restoreIDs) }
@@ -983,6 +1009,7 @@ public final class FanManager: ObservableObject {
                 self.pollInFlight = false
                 guard core.isCurrent(captured) else { return }
                 let now = ProcessInfo.processInfo.systemUptime
+                let hadZeroFans = (self.fanCount == 0)
                 self.publish(list)
 
                 if shouldProbeHelper {
@@ -990,7 +1017,12 @@ public final class FanManager: ObservableObject {
                         if probedVersion >= PrivilegedHelper.requiredFanVersion {
                             self.isHelperReady = true
                             self.wasHelperReady = true
-                            self.helperProbeRetriesRemaining = 0
+                            if self.expectedRestoreFanIDs.isSubset(of: self.confirmedAutoFanIDs) {
+                                self.helperProbeRetriesRemaining = 0
+                            } else {
+                                self.helperProbeRetriesRemaining = max(0, self.helperProbeRetriesRemaining - 1)
+                                self.helperProbeRetryAt = now + 10
+                            }
                         } else {
                             self.helperProbeRetriesRemaining = max(0, self.helperProbeRetriesRemaining - 1)
                             self.helperProbeRetryAt = now + 10
@@ -1001,9 +1033,10 @@ public final class FanManager: ObservableObject {
                     }
                 }
 
-                // Always complete deferred startup/wake restore AND catch newly discovered manual fans even when needsSafety is false (#442, #488, #493).
+                // Always complete deferred startup/wake restore AND catch newly discovered manual fans even when needsSafety is false (#442, #488, #493, #534, #537, #540, #541).
                 if self.mode == .system && !self.isBusy && !list.isEmpty {
-                    if self.pendingStartupRestore {
+                    let hasUnconfirmedFan = list.contains { !self.confirmedAutoFanIDs.contains($0.id) }
+                    if self.pendingStartupRestore && ((self.isHelperReady && (hasUnconfirmedFan || self.expectedRestoreFanIDs.isEmpty)) || hadZeroFans) {
                         self.refreshHardware(restore: true)
                         self.syncPolling()
                         return
@@ -1043,6 +1076,9 @@ public final class FanManager: ObservableObject {
                         }
                         if let freshSample {
                             self.lastBoostTempC = freshSample.peak
+                            if freshSample.peak <= FanControlCore.hotFloorReleaseTempC {
+                                self.hotFloorLatched = false
+                            }
                             if validTelemetry && freshSample.peak < FanControlCore.lowSpeedMaxSafeTempC && self.hasTransientSafetyWarning {
                                 self.hasTransientSafetyWarning = false
                                 if !self.safetyTripped { self.errorMessage = nil }
@@ -1080,7 +1116,7 @@ public final class FanManager: ObservableObject {
                                 && now >= self.thermalBoostWriteBackoffUntil
                                 && freshSample.peak > self.thermalBoostConfig.triggerTempC
                                 && freshSample.peak < FanControlCore.highSpeedMaxSafeTempC {
-                                if let resolved = self.resolveBoostTargets(channels: list, sample: freshSample) {
+                                if let resolved = self.resolveBoostTargets(channels: list, sample: freshSample, updateHotFloorLatch: false) {
                                     let resumingInterruptedBoost = (self.preBoostResumeMode != nil && self.preBoostResumeMode != .system)
                                     let needsSpeedup = resumingInterruptedBoost || list.contains { ch in
                                         guard let want = resolved.map[ch.id] else { return false }
@@ -1237,6 +1273,11 @@ public final class FanManager: ObservableObject {
                                     canReleaseSafely = true
                                 }
                                 if canReleaseSafely {
+                                    if self.hasPendingPreBoostResume && now < self.preBoostResumeBackoffUntil {
+                                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: true)
+                                        self.syncPolling()
+                                        return
+                                    }
                                     if self.restorePreBoostState(channels: list, sample: freshSample) {
                                         self.syncPolling()
                                         return
@@ -1395,21 +1436,37 @@ public final class FanManager: ObservableObject {
         appliedTargets = [:]
         pollTimer?.invalidate(); pollTimer = nil
         let core = self.core
-        let knownIDs = Array(overriddenFanIDs.union(channels.map(\.id))).sorted()
-        let confirmed = queue.sync {
+        let ownedIDs = overriddenFanIDs
+        let hadHelper = isHelperReady || wasHelperReady
+        let knownIDs = Array(ownedIDs.union(channels.map(\.id))).sorted()
+        let result: (confirmed: Bool, skipped: Bool) = queue.sync {
             let ids = Array(Set(knownIDs + core.hardware.channels().map(\.id))).sorted()
-            return core.restore(fans: ids)
+            if ownedIDs.isEmpty && !hadHelper && !core.hardware.isHelperBinaryPresent {
+                return (true, true)
+            }
+            if ownedIDs.isEmpty && core.hardware.helperVersion() < PrivilegedHelper.requiredFanVersion {
+                return (true, true)
+            }
+            return (core.restore(fans: ids), false)
         }
-        isBusy = false; targetRPM = 0; mode = confirmed ? .system : .unknown
-        if confirmed {
+        isBusy = false; targetRPM = 0
+        if result.skipped { mode = .system; return }
+        mode = result.confirmed ? .system : .unknown
+        if result.confirmed {
             overriddenFanIDs = []
         } else {
             errorMessage = unconfirmedMessage; appLog("⚠️ FanControl: chưa xác nhận trả quạt về tự động.")
         }
     }
-    @objc private func willSleep() { isSleeping = true; stopAndRestoreSync() }
+    @objc private func willSleep() {
+        expectedRestoreFanIDs.formUnion(channels.map(\.id))
+        expectedRestoreFanIDs.formUnion(overriddenFanIDs)
+        isSleeping = true
+        stopAndRestoreSync()
+    }
     @objc func didWake() {
         isSleeping = false
+        expectedRestoreFanIDs.formUnion(channels.map(\.id))
         confirmedAutoFanIDs = []
         pendingStartupRestore = true
         if wasHelperReady || core.hardware.isHelperBinaryPresent {

@@ -41,9 +41,11 @@ fileprivate class AppleSiliconHIDReader {
     }
 
     fileprivate private(set) var lastReadHasOverTemp = false
+    fileprivate private(set) var lastReadSafetyPeak: Double = 0
 
     func readTemperatures() -> (cpuAvg: Double, cpuPeak: Double, gpuAvg: Double, battery: Double, nand: Double, hotspot: Double, sensors: [SensorReading]) {
         lastReadHasOverTemp = false
+        lastReadSafetyPeak = 0
         guard let create = fnCreate, let copyServ = fnCopyServices, let copyProp = fnCopyProperty,
               let copyEvt = fnCopyEvent, let getFloat = fnGetFloat else {
             return (0, 0, 0, 0, 0, 0, [])
@@ -100,6 +102,9 @@ fileprivate class AppleSiliconHIDReader {
                 lastReadHasOverTemp = true
             }
             guard temp > 15.0 && temp < 125.0 else { continue }
+            if isSafetySensor {
+                lastReadSafetyPeak = max(lastReadSafetyPeak, temp)
+            }
 
             if name.hasPrefix("PMU tdie") || name.hasPrefix("PMU2 tdie") {
                 cpuTemps.append(temp)
@@ -480,7 +485,7 @@ private final class SMCTempReader {
     func read() -> (cpu: [SensorReading], gpu: [SensorReading], battery: Double, nand: Double, hotspot: Double) {
         let now = ProcessInfo.processInfo.systemUptime
         let hasCPU = keys.contains(where: { $0.group == .cpu })
-        let knowsChipCatalog = PlatformArch.isIntel || Self.chipGeneration() != 0
+        let knowsChipCatalog = PlatformArch.isIntel || !Self.catalog(for: Self.chipGeneration()).cpu.isEmpty
         let catalogOrder = expectedCatalogOrder()
         let missingCatalogKeys = keys.count < catalogOrder.count
         let decision = FanSensorCatalogMerge.supplementaryProbeDecision(
@@ -591,14 +596,14 @@ final class FanSafetyTemperatureReader {
         case .quorumFailed:
             return nil
         case let .noSensors(hotspotPeak):
-            let (cpu, peak, gpu, _, _, hot, sensors) = hid.readTemperatures()
+            let (cpu, peak, gpu, _, _, hot, _) = hid.readTemperatures()
             if hid.lastReadHasOverTemp {
                 // Any matched HID CPU/GPU/Board sensor >= 120°C (< 200°C) fails closed as overheating (#464, #469).
                 return FanThermalSample(peak: 120.0, timestamp: now, cpuAverage: 120.0, cpuPeak: 120.0, hotspot: 120.0)
             }
             guard cpu > 0, peak > 0 else { return nil }
-            // Include ALL individual HID sensors (CPU, GPU, and Board/hotspot) so an over-temp hotspot is never averaged away (#451).
-            let sensorPeak = sensors.map(\.temp).max() ?? 0
+            // Include ONLY safety-contributing HID sensors (CPU, GPU, Board/hotspot), excluding Battery/NAND (#451, #548).
+            let sensorPeak = hid.lastReadSafetyPeak
             let overall = max(peak, gpu, hot, sensorPeak, hotspotPeak ?? 0)
             return FanThermalSample(
                 peak: overall,

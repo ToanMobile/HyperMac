@@ -293,8 +293,8 @@ final class FanControlCore: @unchecked Sendable {
             }
             // Refresh live temperature and fan telemetry immediately before EVERY write (including Fan 0).
             let stepSample = hardware.temperature()
-            let now = ProcessInfo.processInfo.systemUptime
             let stepChannels = hardware.channels()
+            let now = ProcessInfo.processInfo.systemUptime
             guard stepChannels.count == liveInitial.count,
                   Set(stepChannels.map(\.id)) == Set(liveInitial.map(\.id)),
                   stepChannels.allSatisfy(\.hasValidRange) else {
