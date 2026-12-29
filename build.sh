@@ -305,6 +305,9 @@ cleanup_on_install_failure() {
     elif [ "$SWAP_DONE" = "true" ]; then
         rm -rf /Applications/HyperMac.app 2>/dev/null || true
     fi
+    if [ "$HYPERMAC_STOPPED" = "true" ] || [ "$PRESENCELOCK_STOPPED" = "true" ] || [ "$DC_STOPPED" = "true" ]; then
+        sleep 2
+    fi
     if [ "$HYPERMAC_STOPPED" = "true" ]; then
         for p in "${HYPERMAC_RUNNING_PATHS[@]}"; do
             [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
@@ -325,10 +328,14 @@ trap cleanup_on_install_failure EXIT
 
 # Persist any custom-path standalone PresenceLock paths for HyperMac's post-install migration.
 if [ "${#PRESENCELOCK_RUNNING_PATHS[@]}" -gt 0 ]; then
-    MERGED_PL_PATHS=()
-    while IFS= read -r existing; do [ -n "$existing" ] && MERGED_PL_PATHS+=("$existing"); done < <(defaults read com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 2>/dev/null | sed -n 's/^[[:space:]]*"\?\([^",()]*\)"\?,\{0,1\}$/\1/p' || true)
-    MERGED_PL_PATHS+=("${PRESENCELOCK_RUNNING_PATHS[@]}")
-    defaults write com.opensource.hypermac hypermac_presence_pending_standalone_paths_v1 -array "${MERGED_PL_PATHS[@]}"
+    swift -e '
+import Foundation
+let key = "hypermac_presence_pending_standalone_paths_v1"
+guard let ud = UserDefaults(suiteName: "com.opensource.hypermac") else { exit(1) }
+var merged = Set(ud.stringArray(forKey: key) ?? [])
+for p in CommandLine.arguments.dropFirst() where !p.isEmpty { merged.insert(p) }
+ud.set(Array(merged), forKey: key)
+' "${PRESENCELOCK_RUNNING_PATHS[@]}"
 fi
 
 # Stage copy BEFORE shutting down running apps so an unwritable /Applications or low disk space

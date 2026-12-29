@@ -198,6 +198,7 @@ public final class PresenceMonitor {
         if isRequestingPermission {
             postPermissionDesiredState = .paused
         }
+        if hasUnconfirmedLockAttempt && !sessionObserver.isScreenLocked { autoLockCount = max(0, autoLockCount - 1) }
         hasUnconfirmedLockAttempt = false
         cancelScheduledAndActiveWork()
         activityManager.endMonitoringActivity()
@@ -230,6 +231,7 @@ public final class PresenceMonitor {
     public func stop() {
         stateGeneration &+= 1
         postPermissionDesiredState = .none
+        if hasUnconfirmedLockAttempt && !sessionObserver.isScreenLocked { autoLockCount = max(0, autoLockCount - 1) }
         hasUnconfirmedLockAttempt = false
         cancelScheduledAndActiveWork()
         sessionObserver.stopObserving()

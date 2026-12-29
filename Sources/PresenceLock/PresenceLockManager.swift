@@ -63,6 +63,7 @@ public final class PresenceLockManager: ObservableObject {
     private let defaults: UserDefaults
     private let cameraHardwareProvider: @Sendable () -> Bool
     private let onFeatureToggleRefreshPermissions: @MainActor () -> Void
+    private let shouldCheckRunningStandalone: Bool
     private let shouldPerformLegacyMigration: Bool
     private let standaloneTerminationProvider: @MainActor () async -> Bool
     private let hasRunningStandaloneProvider: @MainActor () -> Bool
@@ -125,6 +126,7 @@ public final class PresenceLockManager: ObservableObject {
             onFeatureToggleRefreshPermissions: {
                 PermissionsManager.shared.refreshStatus()
             },
+            shouldCheckRunningStandalone: !isPreview && !isTesting,
             shouldPerformLegacyMigration: !isPreview && !isTesting && !isDryRun && isVerifiedAppBundle,
             intervalStoreForReload: intervalStore,
             scheduleStoreForReload: scheduleStore
@@ -137,6 +139,7 @@ public final class PresenceLockManager: ObservableObject {
         observeHyperMacManagers: Bool = false,
         cameraHardwareProvider: @escaping @Sendable () -> Bool = { AVCaptureDevice.default(for: .video) != nil },
         onFeatureToggleRefreshPermissions: @escaping @MainActor () -> Void = {},
+        shouldCheckRunningStandalone: Bool = false,
         shouldPerformLegacyMigration: Bool = false,
         standaloneTerminationProvider: (@MainActor () async -> Bool)? = nil,
         hasRunningStandaloneProvider: (@MainActor () -> Bool)? = nil,
@@ -147,6 +150,7 @@ public final class PresenceLockManager: ObservableObject {
         self.defaults = defaults
         self.cameraHardwareProvider = cameraHardwareProvider
         self.onFeatureToggleRefreshPermissions = onFeatureToggleRefreshPermissions
+        self.shouldCheckRunningStandalone = shouldCheckRunningStandalone || shouldPerformLegacyMigration
         self.shouldPerformLegacyMigration = shouldPerformLegacyMigration
         self.standaloneTerminationProvider = standaloneTerminationProvider ?? {
             await PresenceLockMigration.waitForStandaloneTermination(maxWaitSeconds: 3.0)
@@ -298,6 +302,10 @@ public final class PresenceLockManager: ObservableObject {
         if shouldPerformLegacyMigration {
             installStandalonePresenceLockWatcher()
             startLegacyMigrationThenMonitor()
+        } else if shouldCheckRunningStandalone {
+            installStandalonePresenceLockWatcher()
+            isBlockedByRunningStandalone = hasRunningStandaloneProvider()
+            reconcileMonitorState()
         } else {
             reconcileMonitorState()
         }
@@ -388,12 +396,19 @@ public final class PresenceLockManager: ObservableObject {
         needsLaunchAtLoginConfirmation = false
         isBlockedByRunningStandalone = true
         reconcileMonitorState()
-        startLegacyMigrationThenMonitor(forceCheck: true)
+        if shouldPerformLegacyMigration {
+            startLegacyMigrationThenMonitor(forceCheck: true)
+        }
     }
 
     private func handleStandaloneTerminatedNotification() {
         guard isBlockedByRunningStandalone, !hasRunningStandaloneProvider() else { return }
-        startLegacyMigrationThenMonitor(forceCheck: true)
+        if shouldPerformLegacyMigration {
+            startLegacyMigrationThenMonitor(forceCheck: true)
+        } else {
+            isBlockedByRunningStandalone = false
+            reconcileMonitorState()
+        }
     }
 
     private func handleCameraHardwareChanged() {
@@ -532,6 +547,7 @@ public final class PresenceLockManager: ObservableObject {
                             loginItemPaths: loginPaths,
                             bundlePaths: allPaths,
                             expectedGeneration: migGen,
+                            expectedLoginGeneration: postGen,
                             markCompleteIfNoIndeterminate: !migration.loginStatusIndeterminate
                         )
                     }
@@ -541,6 +557,7 @@ public final class PresenceLockManager: ObservableObject {
                     loginItemPaths: [],
                     bundlePaths: allPaths,
                     expectedGeneration: migGen,
+                    expectedLoginGeneration: preQueryLoginGen,
                     markCompleteIfNoIndeterminate: !migration.loginStatusIndeterminate
                 )
             } else if candidates.isEmpty && !migration.loginStatusIndeterminate {
@@ -559,12 +576,14 @@ public final class PresenceLockManager: ObservableObject {
         loginItemPaths: [String],
         bundlePaths: [String],
         expectedGeneration: UInt64,
+        expectedLoginGeneration: UInt64? = nil,
         markCompleteIfNoIndeterminate: Bool
     ) async -> Bool {
         let guardState = retirementGuard
         for path in loginItemPaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
+                  expectedLoginGeneration == nil || LaunchAtLoginManager.shared.currentGeneration == expectedLoginGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return false }
             let removed: Bool = await withCheckedContinuation { cont in
@@ -585,6 +604,7 @@ public final class PresenceLockManager: ObservableObject {
         for path in bundlePaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
+                  expectedLoginGeneration == nil || LaunchAtLoginManager.shared.currentGeneration == expectedLoginGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return false }
             let retired: Bool = await withCheckedContinuation { cont in
@@ -627,8 +647,12 @@ public final class PresenceLockManager: ObservableObject {
             if !succeeded { if !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }; return }
             let postGen = LaunchAtLoginManager.shared.currentGeneration
             Task { @MainActor [weak self] in
-                guard let self, LaunchAtLoginManager.shared.currentGeneration == postGen else { return }
-                let ok = await self.retireLegacyPathsSafely(loginItemPaths: [], bundlePaths: paths, expectedGeneration: migGen, markCompleteIfNoIndeterminate: true)
+                guard let self else { return }
+                guard LaunchAtLoginManager.shared.currentGeneration == postGen else {
+                    if self.migrationGeneration == migGen && !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }
+                    return
+                }
+                let ok = await self.retireLegacyPathsSafely(loginItemPaths: [], bundlePaths: paths, expectedGeneration: migGen, expectedLoginGeneration: postGen, markCompleteIfNoIndeterminate: true)
                 if !ok && self.migrationGeneration == migGen && !self.isBlockedByRunningStandalone { self.needsLaunchAtLoginConfirmation = true }
             }
         }

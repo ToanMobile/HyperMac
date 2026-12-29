@@ -211,12 +211,14 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 return (nil, false)
             }
             if roleResult.role == "AXWebArea" {
+                if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return (nil, false) }
                 let urlResult = urlOf(current)
                 return (urlResult.url, urlResult.ok)
             }
             if roleResult.role == "AXApplication" {
                 return (nil, true)
             }
+            if let deadline, CFAbsoluteTimeGetCurrent() >= deadline { return (nil, false) }
             let parentResult = parentOf(current)
             if !parentResult.ok {
                 return (nil, false)
@@ -252,7 +254,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             session.resetContext()
             modifierDetector.cancel()
             activeFocusIdentity = nil
-            cachedTarget = nil
+            if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
         }
         if let frontmostBundleID {
             if self.frontmostBundleID != frontmostBundleID {
@@ -669,6 +671,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             return nil
         case .replace(let backspaces, let insert, let repostOriginalKey):
             if keyCode == 51, backspaces == 1, insert.isEmpty, !repostOriginalKey {
+                clearContext()
                 return pass
             }
             emitReplacement(
@@ -798,7 +801,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         Self.extractWebAreaURL(
             startingAt: element,
             maxHops: Self.maxWebAreaParentHops,
-            deadline: CFAbsoluteTimeGetCurrent() + 0.035,
+            deadline: CFAbsoluteTimeGetCurrent() + 0.06,
             roleOf: { node in
                 AXUIElementSetMessagingTimeout(node, 0.03)
                 var roleRef: CFTypeRef?

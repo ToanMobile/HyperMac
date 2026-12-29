@@ -205,6 +205,7 @@ public enum PresenceLockMigration {
             )
         }
 
+        targetDefaults.set(false, forKey: loginMigratedFlagKey)
         let legacyUserDisabled = legacyDefaults?.bool(forKey: legacyUserDisabledLoginKey) ?? false
         var activeLoginPaths: [String] = []
         var resolvedRetirablePaths: [String] = []
