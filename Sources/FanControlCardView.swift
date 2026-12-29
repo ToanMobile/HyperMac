@@ -271,8 +271,8 @@ struct FanControlCardView: View {
                 }
 
                 Text(tr(
-                    "Tự hạ về Hệ thống khi nhiệt độ giảm ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C",
-                    "Automatically lowers back to System at ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C"
+                    "Tự trả lại chế độ trước đó (hoặc Hệ thống) khi nhiệt độ giảm ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C",
+                    "Restores previous mode (or System) at ≤ \(Int(fan.thermalBoostConfig.releaseTempC))°C"
                 ))
                 .font(.system(size: FS.caption))
                 .foregroundStyle(.secondary)

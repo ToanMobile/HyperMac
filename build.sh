@@ -257,7 +257,7 @@ fi
 codesign --verify --deep --strict "${APP_DIR}"
 if [ "${HYPERMAC_ALLOW_ADHOC_INSTALL:-0}" != "1" ]; then
     APP_SIG="$(codesign -dv --verbose=4 "${APP_DIR}" 2>&1 || true)"
-    if [ "$SIGNED_WITH_IDENTITY" != "true" ] || ! grep -qE "^Authority=${SIGN_IDENTITY}$" <<< "$APP_SIG"; then
+    if [ "$SIGNED_WITH_IDENTITY" != "true" ] || ! grep -qxF "Authority=${SIGN_IDENTITY}" <<< "$APP_SIG"; then
         echo "❌ Bản build mới chưa được ký bằng '${SIGN_IDENTITY}' — hủy cài đặt để không làm mất quyền TCC. (Đặt HYPERMAC_ALLOW_ADHOC_INSTALL=1 để ghi đè)." >&2
         exit 1
     fi

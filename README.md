@@ -81,7 +81,7 @@ Gói build nằm trong `build/`. Tùy chọn `--no-run` chỉ đóng gói. Để
 
 - **Bộ gõ Tiếng Việt (Telex / Simple Telex / VNI):** Tích hợp trực tiếp lõi `TelexCore` từ [ptrinh/VietTelex](https://github.com/ptrinh/VietTelex) (MIT) cùng cơ chế sửa tự điền & phím tắt `⌃⇧` tham khảo từ [ninhhaidang/dkey](https://github.com/ninhhaidang/dkey) (MIT), hiển thị huy hiệu `V` / `E` trên thanh menu, tự phát hiện xung đột nguồn gõ / bộ gõ ngoài và tự bỏ qua ứng dụng Remote Desktop / VM.
 - **Tự khóa màn hình theo Camera (PresenceLock):** Gộp hoàn chỉnh tính năng tự khóa màn hình theo camera + lịch hoạt động theo giờ và thứ trong tuần (`T2–T6`) vào tab Phím tắt, tự di trú cài đặt từ bản `PresenceLock.app` độc lập, hoạt động bình thường khi bật Chống sleep và chỉ tạm nhường khi bật Màn hình ảo.
-- **Quạt & tối giản giao diện:** Bổ sung tự tăng quạt theo ngưỡng nhiệt độ (mặc định `> 90°C` đẩy `7,000 RPM`, tự hạ về Hệ thống khi mát lại), sửa ngưỡng an toàn cảm biến trên Apple Silicon, gỡ toàn bộ mục Donate / Hoàn tiền / Báo lỗi / Tác giả / tự cập nhật khỏi giao diện và bổ sung `THIRD_PARTY_NOTICES.md`.
+- **Quạt & tối giản giao diện:** Bổ sung tự tăng quạt theo ngưỡng nhiệt độ (mặc định `> 90°C` đẩy `7,000 RPM`, tự trả lại chế độ trước đó hoặc Hệ thống khi mát lại), sửa ngưỡng an toàn cảm biến trên Apple Silicon, gỡ toàn bộ mục Donate / Hoàn tiền / Báo lỗi / Tác giả / tự cập nhật khỏi giao diện và bổ sung `THIRD_PARTY_NOTICES.md`.
 
 ### [v2.0.6]
 

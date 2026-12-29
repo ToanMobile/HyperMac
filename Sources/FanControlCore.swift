@@ -49,25 +49,18 @@ struct FanThermalSample: Sendable {
 enum FanTargetSpec: Equatable, Sendable {
     /// Proportional scaling across all fans (used by Medium/High/Manual slider/Curve).
     case proportional(Double)
-    /// Per-fan clamped absolute RPM (used by Thermal Auto-Boost).
-    /// - `floorHighCoolingWhenHot`: at >= 95°C (or while recovering from a safety trip), floors each fan at 80% maxRPM.
-    /// - `preserveMinimumPerChannel`: optional per-channel floor (e.g. live actual or prior faster target on boost start/escalation)
-    ///   so Auto-Boost NEVER slows an already-faster fan, while steady-state polls leave it empty to avoid chasing tachometer jitter.
-    case absoluteRPM(Double, floorHighCoolingWhenHot: Bool = true, preserveMinimumPerChannel: [Int: Int] = [:])
+    /// Explicit per-channel target RPMs (used by Thermal Auto-Boost overlay).
+    case perChannel([Int: Int])
 
     var isValid: Bool {
         switch self {
         case .proportional(let r): return r.isFinite
-        case .absoluteRPM(let rpm, _, _): return rpm.isFinite && rpm >= 0
+        case .perChannel(let map): return !map.isEmpty && map.values.allSatisfy { $0 >= 0 && $0 <= 100_000 }
         }
     }
 
     /// Resolves per-channel integer RPM targets; returns `nil` if any channel has an invalid/NaN range.
-    func resolveTargets(
-        for channels: [FanChannel],
-        peakTempC: Double? = nil,
-        forceHighCoolingFloor: Bool = false
-    ) -> [Int]? {
+    func resolveTargets(for channels: [FanChannel]) -> [Int]? {
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange) else { return nil }
         switch self {
         case .proportional(let ratio):
@@ -75,51 +68,15 @@ enum FanTargetSpec: Equatable, Sendable {
             return channels.map {
                 Int(min(max(($0.maximum * clamped).rounded(), $0.minimum), $0.maximum))
             }
-        case .absoluteRPM(let rpm, let floorHot, let preserveMin):
-            let applyHotFloor = floorHot && (forceHighCoolingFloor || (peakTempC ?? 0) >= FanControlCore.lowSpeedMaxSafeTempC)
-            return channels.map { ch in
-                var desired = rpm
-                if applyHotFloor {
-                    desired = max(desired, ch.maximum * 0.80)
-                }
-                if let floor = preserveMin[ch.id] {
-                    desired = max(desired, Double(floor))
-                }
-                return Int(min(max(desired.rounded(), ch.minimum), ch.maximum))
+        case .perChannel(let map):
+            var resolved: [Int] = []
+            resolved.reserveCapacity(channels.count)
+            for ch in channels {
+                guard let want = map[ch.id] else { return nil }
+                resolved.append(Int(min(max(Double(want), ch.minimum), ch.maximum)))
             }
+            return resolved
         }
-    }
-
-    /// Evaluates high-cooling eligibility against the ACTUAL temperature and targets.
-    static func areTargetsHighCooling(
-        targets: [Int],
-        channels: [FanChannel],
-        isNewOverride: Bool = true
-    ) -> Bool {
-        guard targets.count == channels.count, !channels.isEmpty else { return false }
-        return zip(channels, targets).allSatisfy { ch, target in
-            guard ch.hasValidRange else { return false }
-            let meetsHighRatio = Double(target) >= ch.maximum * FanControlCore.highCoolingRatioThreshold
-            if let actual = ch.actual, actual.isFinite {
-                let clampedActual = min(ch.maximum, actual)
-                let notSlowing = Double(target) >= clampedActual - 200
-                if meetsHighRatio && notSlowing { return true }
-                if Double(target) >= ch.maximum * 0.65 {
-                    return isNewOverride
-                        ? Double(target) >= clampedActual + 100
-                        : Double(target) >= clampedActual - 200
-                }
-                return false
-            }
-            return meetsHighRatio
-        }
-    }
-
-    func isHighCooling(for channels: [FanChannel], peakTempC: Double? = nil, forceHighCoolingFloor: Bool = false) -> Bool {
-        guard let targets = resolveTargets(for: channels, peakTempC: peakTempC, forceHighCoolingFloor: forceHighCoolingFloor) else {
-            return false
-        }
-        return Self.areTargetsHighCooling(targets: targets, channels: channels, isNewOverride: true)
     }
 }
 
@@ -140,12 +97,17 @@ enum FanWriteFailure: String, Error, Sendable {
 }
 
 protocol FanHardware: Sendable {
+    var isHelperBinaryPresent: Bool { get }
     func channels() -> [FanChannel]
     func helperVersion() -> Int
     func temperature() -> FanThermalSample?
     func setRPM(_ rpm: Int, fan: Int) -> Result<Void, FanWriteFailure>
     func restoreAuto(fan: Int) -> Bool
     func autoIsConfirmed(fans: [Int]) -> Bool
+}
+
+extension FanHardware {
+    var isHelperBinaryPresent: Bool { false }
 }
 
 enum FanOperationResult: Equatable {
@@ -162,13 +124,13 @@ enum FanOperationResult: Equatable {
 
 /// This object is driven on one serial queue. Only the cancellation counter crosses threads.
 final class FanControlCore: @unchecked Sendable {
-    /// Accounts for integer RPM rounding (e.g. `round(7199 * 0.80) / 7199 = 0.79997`).
-    static let highCoolingRatioThreshold: Double = 0.795
     /// Max peak temperature allowed when setting lower manual speeds (< 65% or slowing hot fan).
     static let lowSpeedMaxSafeTempC: Double = 95.0
+    /// Hysteresis temperature below which a raised 80% hot-boost floor may release.
+    static let hotFloorReleaseTempC: Double = 92.0
     /// Max peak temperature allowed even for high-cooling overrides.
     static let highSpeedMaxSafeTempC: Double = 105.0
-    /// Hysteresis temperature required to auto-clear a latched `safetyTripped` state in System mode.
+    /// Hysteresis temperature required to auto-clear an idle `safetyTripped` indicator in System mode.
     static let recoveryTempC: Double = 80.0
 
     private let lock = NSLock()
@@ -184,21 +146,35 @@ final class FanControlCore: @unchecked Sendable {
     func begin() -> UInt64 { lock.lock(); defer { lock.unlock() }; generation &+= 1; return generation }
     func isCurrent(_ token: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return token == generation }
 
-    /// Direction-aware thermal safety check shared by `apply()`, `poll()`, and `evaluateCurveNow()`.
-    /// - `isNewOverride == true` (authorizing a fresh override): in 95..<105°C, allows either high cooling
-    ///   (>= 79.5% maxRPM and not slowing > 200 RPM below live actual) OR mid-high acceleration
-    ///   (>= 65% maxRPM and >= live actual + 100 RPM).
-    /// - `isNewOverride == false` (verification & steady-state `poll()`): allows holding an already-authorized
-    ///   >= 65% speed once the physical fan catches up (`>= live actual - 200 RPM`) without self-tripping.
-    /// - Missing live `actual` RPM in 95..<105°C returns `.missingSensor` (never misreported as overheating).
+    /// Single thermal-safety rule shared by `apply()`, `poll()`, and `evaluateCurveNow()`.
+    /// - Requires fresh `sample` and valid live `channels` (`hasValidRange`, finite `actual`, non-nil `manual`)
+    ///   at ALL temperatures so `apply()` and `poll()` agree consistently.
+    /// - `peak >= 105°C`: always `.unsafeTemperature(peak, 105)`.
+    /// - `peak < 95°C`: always `.safe`.
+    /// - `95°C <= peak < 105°C`: per channel `(ch, target)`:
+    ///   - `highFloor = Int((ch.maximum * 0.80).rounded()) - 5`
+    ///   - `midFloor  = Int((ch.maximum * 0.65).rounded())`
+    ///   - Never allows `< midFloor` (prevents slow manual overrides from staying pinned at 95–104.9°C).
+    ///   - When `ch.manual == true` (already manual):
+    ///     - During a new write (`isWriteCheck == true`), allows holding or speeding up (`target >= max(actual, ch.target) - 5`,
+    ///       blocking step-by-step downward ratcheting at 104°C while allowing 70%→71% or unchanged curve edits).
+    ///     - During verification / steady-state polling (`isWriteCheck == false`), allows `target >= actual - 200` (absorbs tachometer jitter).
+    ///   - When `ch.manual == false` (taking control from macOS while hot):
+    ///     - Requires high cooling (`>= highFloor` and `>= actual - 200`) OR mid-high active speedup (`>= midFloor` and `>= actual + 100`).
     static func evaluateThermalSafety(
         sample: FanThermalSample?,
         targets: [Int],
         channels: [FanChannel],
         now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-        isNewOverride: Bool = true
+        isWriteCheck: Bool = false
     ) -> FanThermalSafetyVerdict {
         guard let sample, sample.isFresh(at: now) else {
+            return .missingSensor
+        }
+        guard targets.count == channels.count, !channels.isEmpty else {
+            return .missingSensor
+        }
+        guard channels.allSatisfy({ $0.hasValidRange && ($0.actual?.isFinite == true) && $0.manual != nil }) else {
             return .missingSensor
         }
         if sample.peak >= highSpeedMaxSafeTempC {
@@ -207,25 +183,22 @@ final class FanControlCore: @unchecked Sendable {
         if sample.peak < lowSpeedMaxSafeTempC {
             return .safe
         }
-        guard targets.count == channels.count, !channels.isEmpty else {
-            return .missingSensor
-        }
-        guard channels.allSatisfy({ $0.hasValidRange && ($0.actual?.isFinite == true) }) else {
-            return .missingSensor
-        }
         let allSafeCooling = zip(channels, targets).allSatisfy { ch, target in
             let clampedActual = min(ch.maximum, ch.actual!)
-            let highCoolingNotSlowing = Double(target) >= ch.maximum * highCoolingRatioThreshold
-                && Double(target) >= clampedActual - 200
-            let midHighCooling: Bool
-            if Double(target) >= ch.maximum * 0.65 {
-                midHighCooling = isNewOverride
-                    ? Double(target) >= clampedActual + 100
-                    : Double(target) >= clampedActual - 200
+            let highFloor = Int((ch.maximum * 0.80).rounded()) - 5
+            let midFloor = Int((ch.maximum * 0.65).rounded())
+            guard target >= midFloor else { return false }
+            if ch.manual == true {
+                if isWriteCheck {
+                    let currentFloor = min(ch.maximum, max(clampedActual, (ch.target?.isFinite == true ? ch.target! : 0)))
+                    return Double(target) >= currentFloor - 5
+                }
+                return Double(target) >= clampedActual - 200
             } else {
-                midHighCooling = false
+                let highCoolingNotSlowing = target >= highFloor && Double(target) >= clampedActual - 200
+                let midHighSpeedup = Double(target) >= clampedActual + 100
+                return highCoolingNotSlowing || midHighSpeedup
             }
-            return highCoolingNotSlowing || midHighCooling
         }
         return allSafeCooling ? .safe : .unsafeTemperature(peak: sample.peak, limit: lowSpeedMaxSafeTempC)
     }
@@ -248,19 +221,19 @@ final class FanControlCore: @unchecked Sendable {
         ratio: Double,
         channels: [FanChannel],
         token: UInt64,
-        requireHighCoolingLatch: Bool = false
+        rollbackIDs: [Int]? = nil
     ) -> FanOperationResult {
-        apply(target: .proportional(ratio), channels: channels, token: token, requireHighCoolingLatch: requireHighCoolingLatch)
+        apply(target: .proportional(ratio), channels: channels, token: token, rollbackIDs: rollbackIDs)
     }
 
     func apply(
         target: FanTargetSpec,
         channels: [FanChannel],
         token: UInt64,
-        requireHighCoolingLatch: Bool = false
+        rollbackIDs: [Int]? = nil
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
-        let ids = channels.map(\.id)
+        let ids = Array(Set((rollbackIDs ?? []) + channels.map(\.id))).sorted()
         func fail(verdict: FanThermalSafetyVerdict? = nil, fan: Int? = nil, reason: FanWriteFailure = .range) -> FanOperationResult {
             let restored = restore(fans: ids)
             if !isCurrent(token) { return .superseded }
@@ -278,30 +251,15 @@ final class FanControlCore: @unchecked Sendable {
         }
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange), target.isValid else { return fail() }
 
-        // Read live hardware channels strictly (fail-closed on empty/invalid live telemetry — never fall back to stale snapshot!).
+        // Read live hardware channels strictly (fail-closed on empty/invalid live telemetry).
         let liveInitial = hardware.channels()
-        guard liveInitial.count == channels.count, liveInitial.allSatisfy(\.hasValidRange) else {
+        guard liveInitial.count == channels.count,
+              Set(liveInitial.map(\.id)) == Set(channels.map(\.id)),
+              liveInitial.allSatisfy(\.hasValidRange) else {
             return fail(verdict: .missingSensor)
         }
-
-        let initialSample = hardware.temperature()
-        guard let targets = target.resolveTargets(
-            for: liveInitial,
-            peakTempC: initialSample?.peak,
-            forceHighCoolingFloor: requireHighCoolingLatch
-        ) else {
+        guard let targets = target.resolveTargets(for: liveInitial) else {
             return fail(verdict: .missingSensor)
-        }
-        let initialVerdict = Self.evaluateThermalSafety(
-            sample: initialSample,
-            targets: targets,
-            channels: liveInitial,
-            isNewOverride: true
-        )
-        guard initialVerdict == .safe else { return fail(verdict: initialVerdict) }
-
-        if requireHighCoolingLatch && !FanTargetSpec.areTargetsHighCooling(targets: targets, channels: liveInitial, isNewOverride: true) {
-            return fail(verdict: .unsafeTemperature(peak: initialSample?.peak ?? 0, limit: Self.lowSpeedMaxSafeTempC))
         }
 
         var wroteAnyFan = false
@@ -310,25 +268,20 @@ final class FanControlCore: @unchecked Sendable {
                 if wroteAnyFan { _ = restore(fans: ids) }
                 return .superseded
             }
-            // Refresh live fan telemetry before each remaining fan write so fan 1 cannot be slowed
-            // if macOS accelerated it while fan 0 was being written (#373).
-            let stepChannels: [FanChannel]
-            if idx == 0 {
-                stepChannels = liveInitial
-            } else {
-                let refreshed = hardware.channels()
-                guard refreshed.count == channels.count, refreshed.allSatisfy(\.hasValidRange) else {
-                    return fail(verdict: .missingSensor)
-                }
-                stepChannels = refreshed
-            }
+            // Refresh live temperature and fan telemetry immediately before EVERY write (including Fan 0).
             let stepSample = hardware.temperature()
+            let stepChannels = hardware.channels()
+            guard stepChannels.count == liveInitial.count,
+                  Set(stepChannels.map(\.id)) == Set(liveInitial.map(\.id)),
+                  stepChannels.allSatisfy(\.hasValidRange) else {
+                return fail(verdict: .missingSensor)
+            }
             if idx > 0 {
                 let writtenVerdict = Self.evaluateThermalSafety(
                     sample: stepSample,
                     targets: Array(targets[0..<idx]),
                     channels: Array(stepChannels[0..<idx]),
-                    isNewOverride: false
+                    isWriteCheck: false
                 )
                 guard writtenVerdict == .safe else { return fail(verdict: writtenVerdict) }
             }
@@ -336,7 +289,7 @@ final class FanControlCore: @unchecked Sendable {
                 sample: stepSample,
                 targets: Array(targets[idx...]),
                 channels: Array(stepChannels[idx...]),
-                isNewOverride: true
+                isWriteCheck: true
             )
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }
             wroteAnyFan = true
@@ -352,14 +305,16 @@ final class FanControlCore: @unchecked Sendable {
                 return .superseded
             }
             let actual = hardware.channels()
-            guard actual.count == channels.count, actual.allSatisfy(\.hasValidRange) else {
+            guard actual.count == liveInitial.count,
+                  Set(actual.map(\.id)) == Set(liveInitial.map(\.id)),
+                  actual.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
             let verifyVerdict = Self.evaluateThermalSafety(
                 sample: hardware.temperature(),
                 targets: targets,
                 channels: actual,
-                isNewOverride: false
+                isWriteCheck: false
             )
             guard verifyVerdict == .safe else { return fail(verdict: verifyVerdict) }
             unverifiedFan = zip(liveInitial, targets).first { channel, targetRPM in

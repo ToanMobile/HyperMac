@@ -160,6 +160,16 @@ private struct SMCSensorKey {
 /// `Tp02/Tp06/Tp0A/Tp0E/Tp0g/Tp0k/Tp0o/Tp0s` không phải nhân CPU và luôn cao hơn 15–20°C,
 /// làm "CPU nóng nhất" bị vọt ảo.
 /// Không cần root. Bố cục struct 80 byte theo `SMCKeyData_t` của smc.c.
+/// Explicit outcome of an SMC fan-safety temperature read so `FanSafetyTemperatureReader`
+/// only falls back to HID when no CPU/GPU SMC sensors exist, and NEVER hides an explicit
+/// over-temperature reading or quorum failure behind HID fallback.
+enum FanSafetySMCOutcome: Equatable, Sendable {
+    case fresh(peak: Double, cpuAverage: Double, cpuPeak: Double, hotspot: Double)
+    case overTemperature
+    case quorumFailed
+    case noSensors(hotspotPeak: Double?)
+}
+
 /// Pure, testable quorum evaluator for SMC fan-safety temperature readings.
 /// Counts CPU and GPU sensors independently (never mixing hotspot into CPU/GPU quorum) and tolerates
 /// at most 2 transient single-key glitches per group while remaining fail-closed if sensors drop out.
@@ -186,17 +196,41 @@ enum FanSensorQuorum {
         }
         return (cpuSamples + gpuSamples + hotspotSamples).max()
     }
+
+    static func evaluateSMCOutcome(
+        cpuTotal: Int,
+        cpuSamples: [Double],
+        gpuTotal: Int,
+        gpuSamples: [Double],
+        hotspotSamples: [Double],
+        hasOverTempReading: Bool = false
+    ) -> FanSafetySMCOutcome {
+        if hasOverTempReading { return .overTemperature }
+        if cpuTotal == 0 && gpuTotal == 0 {
+            return .noSensors(hotspotPeak: hotspotSamples.max())
+        }
+        guard let peak = evaluateSafetyPeak(
+            cpuTotal: cpuTotal,
+            cpuSamples: cpuSamples,
+            gpuTotal: gpuTotal,
+            gpuSamples: gpuSamples,
+            hotspotSamples: hotspotSamples,
+            hasOverTempReading: false
+        ) else {
+            return .quorumFailed
+        }
+        let cpuAvg = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+        let cpuPeak = cpuSamples.max() ?? peak
+        let hotspot = (hotspotSamples + gpuSamples + cpuSamples).max() ?? peak
+        return .fresh(peak: peak, cpuAverage: cpuAvg, cpuPeak: cpuPeak, hotspot: hotspot)
+    }
 }
 
 private final class SMCTempReader {
     private var conn: io_connect_t = 0
     private var keys: [SMCSensorKey]?   // nil = chưa dò
     private var lastGood: [UInt32: Double] = [:]
-    fileprivate var freshFanSafetyPeak: Double?
-    fileprivate var freshFanCPUAvg: Double?
-    fileprivate var freshFanCPUPeak: Double?
-    fileprivate var freshFanHotspot: Double?
-    fileprivate var hasFanCPUSensors = false
+    fileprivate var safetyOutcome: FanSafetySMCOutcome = .noSensors(hotspotPeak: nil)
 
     init() { openIfNeeded() }
     private func openIfNeeded() {
@@ -348,14 +382,11 @@ private final class SMCTempReader {
 
     /// Đọc nhiệt độ CPU, GPU và cảm biến phụ trợ từ SMC (hỗ trợ cả Apple Silicon M1–M5 và Mac Intel).
     func read() -> (cpu: [SensorReading], gpu: [SensorReading], battery: Double, nand: Double, hotspot: Double) {
-        if keys == nil { keys = discover() }
+        if keys == nil || (PlatformArch.isAppleSilicon && Self.chipGeneration() != 0 && !(keys?.contains(where: { $0.group == .cpu }) ?? false)) {
+            keys = discover()
+        }
         var cpu: [SensorReading] = [], gpu: [SensorReading] = []
         var bat: Double = 0, nand: Double = 0, hot: Double = 0
-        freshFanSafetyPeak = nil
-        freshFanCPUAvg = nil
-        freshFanCPUPeak = nil
-        freshFanHotspot = nil
-        hasFanCPUSensors = (keys ?? []).contains { $0.group == .cpu }
         var freshCPUSamples: [Double] = []
         var freshGPUSamples: [Double] = []
         var freshHotSamples: [Double] = []
@@ -410,19 +441,14 @@ private final class SMCTempReader {
                 hot = max(hot, t)
             }
         }
-        if let peak = FanSensorQuorum.evaluateSafetyPeak(
+        safetyOutcome = FanSensorQuorum.evaluateSMCOutcome(
             cpuTotal: cpuTotal,
             cpuSamples: freshCPUSamples,
             gpuTotal: gpuTotal,
             gpuSamples: freshGPUSamples,
             hotspotSamples: freshHotSamples,
             hasOverTempReading: hasOverTempReading
-        ) {
-            freshFanSafetyPeak = peak
-            freshFanCPUAvg = freshCPUSamples.reduce(0, +) / Double(freshCPUSamples.count)
-            freshFanCPUPeak = freshCPUSamples.max()
-            freshFanHotspot = (freshHotSamples + freshGPUSamples + freshCPUSamples).max()
-        }
+        )
         return (cpu, gpu, bat, nand, hot)
     }
 }
@@ -433,27 +459,31 @@ final class FanSafetyTemperatureReader {
     private let hid = AppleSiliconHIDReader()
     func sample() -> FanThermalSample? {
         _ = smc.read()
-        if smc.hasFanCPUSensors {
-            guard let peak = smc.freshFanSafetyPeak else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        switch smc.safetyOutcome {
+        case let .fresh(peak, cpuAvg, cpuPeak, hotspot):
             return FanThermalSample(
                 peak: peak,
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                cpuAverage: smc.freshFanCPUAvg,
-                cpuPeak: smc.freshFanCPUPeak,
-                hotspot: smc.freshFanHotspot
+                timestamp: now,
+                cpuAverage: cpuAvg,
+                cpuPeak: cpuPeak,
+                hotspot: hotspot
+            )
+        case .overTemperature, .quorumFailed:
+            return nil
+        case let .noSensors(hotspotPeak):
+            let (cpu, peak, gpu, _, _, hot, sensors) = hid.readTemperatures()
+            guard cpu > 0, peak > 0 else { return nil }
+            let sensorPeak = sensors.filter { $0.category == "CPU" || $0.category == "GPU" }.map(\.temp).max() ?? 0
+            let overall = max(peak, gpu, hot, sensorPeak, hotspotPeak ?? 0)
+            return FanThermalSample(
+                peak: overall,
+                timestamp: now,
+                cpuAverage: cpu,
+                cpuPeak: peak,
+                hotspot: max(hot, gpu, peak, hotspotPeak ?? 0)
             )
         }
-        let (cpu, peak, gpu, _, _, hot, sensors) = hid.readTemperatures()
-        guard cpu > 0, peak > 0 else { return nil }
-        let sensorPeak = sensors.filter { $0.category == "CPU" || $0.category == "GPU" }.map(\.temp).max() ?? 0
-        let overall = max(peak, gpu, hot, sensorPeak)
-        return FanThermalSample(
-            peak: overall,
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            cpuAverage: cpu,
-            cpuPeak: peak,
-            hotspot: max(hot, gpu, peak)
-        )
     }
 }
 

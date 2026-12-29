@@ -6,6 +6,7 @@ private final class MockFans: FanHardware, @unchecked Sendable {
     private let lock = NSLock()
     private var fans: [FanChannel]
     var version = PrivilegedHelper.requiredFanVersion
+    var isHelperBinaryPresent = false
     var failSetID: Int?
     var failRestoreID: Int?
     var ignoreTargetID: Int?
@@ -170,12 +171,32 @@ struct FanControlTests {
             hotspotSamples: [],
             hasOverTempReading: true
         ) == nil)
-        // Complete GPU outage -> fail-closed nil
-        #expect(FanSensorQuorum.evaluateSafetyPeak(
-            cpuTotal: 10, cpuSamples: Array(repeating: 80.0, count: 10),
-            gpuTotal: 8, gpuSamples: [],
-            hotspotSamples: [70]
-        ) == nil)
+        // 6. Outcome evaluator: over-temperature ALWAYS wins (even with 0 CPU/GPU keys),
+        //    while unknown chip with 0 CPU + 0 GPU + healthy hotspot returns .noSensors for HID fallback (#348, #381, #408)
+        #expect(FanSensorQuorum.evaluateSMCOutcome(
+            cpuTotal: 0, cpuSamples: [],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: [45, 48],
+            hasOverTempReading: false
+        ) == .noSensors(hotspotPeak: 48))
+        #expect(FanSensorQuorum.evaluateSMCOutcome(
+            cpuTotal: 0, cpuSamples: [],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: [],
+            hasOverTempReading: true
+        ) == .overTemperature)
+        #expect(FanSensorQuorum.evaluateSMCOutcome(
+            cpuTotal: 3, cpuSamples: [64, 67],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: [],
+            hasOverTempReading: true
+        ) == .overTemperature)
+        #expect(FanSensorQuorum.evaluateSMCOutcome(
+            cpuTotal: 3, cpuSamples: [64],
+            gpuTotal: 0, gpuSamples: [],
+            hotspotSamples: [],
+            hasOverTempReading: false
+        ) == .quorumFailed)
     }
     @Test func staleQueuedCommandsNeverTouchHardware() {
         let hw = MockFans()
@@ -540,8 +561,8 @@ struct FanControlTests {
         #expect(m4.events.filter { $0.hasPrefix("set/") }.count == steadyWrites)
         #expect(m4Mgr.mode == .thermalBoost)
 
-        // 3. Lower boost RPM (5000) recovers from missing-sensor safety trip at 94°C (#357)
-        //    AND publishes verified hardware target RPM (4800 / 6261) instead of requested 3000/5000 (#383)
+        // 3. Lower boost RPM (5000) recovers from missing-sensor safety trip at 94°C (#357, #388)
+        //    AND at 96°C publishes verified hardware hot-floor target RPM (6261) instead of requested 5000 (#383)
         m4Mgr.setThermalBoostTargetRPM(5000)
         try await wait { !m4Mgr.isBusy }
         m4.noTemperature = true
@@ -553,6 +574,10 @@ struct FanControlTests {
         m4Mgr.poll()
         try await wait { m4Mgr.mode == .thermalBoost && !m4Mgr.isBusy }
         #expect(!m4Mgr.safetyTripped)
+        #expect(m4Mgr.targetRPM == 5000)
+        m4.peak = 96
+        m4Mgr.poll()
+        try await wait { !m4Mgr.isBusy && m4Mgr.targetRPM == 6261 }
         #expect(m4Mgr.targetRPM == 6261) // 80% hot floor of 7826 verified and published!
         m4Mgr.setThermalBoostEnabled(false)
         try await wait { m4Mgr.mode == .system && !m4Mgr.isBusy }
@@ -685,14 +710,37 @@ struct FanControlTests {
         #expect(!hwRace.events.contains { $0.hasPrefix("set/1/") })
         #expect(hwRace.channels().allSatisfy { $0.manual == false })
 
-        // 3. Temperature drop 96°C -> 92°C between poll and worker MUST NOT write low 3000 RPM while safetyTripped (#374)
-        let hwLatch = MockFans(count: 1) // max 6000
-        let coreLatch = FanControlCore(hardware: hwLatch, attempts: 1, pause: {})
-        hwLatch.peak = 92
-        let boostLow = FanTargetSpec.absoluteRPM(3000, floorHighCoolingWhenHot: true)
-        #expect(coreLatch.apply(target: boostLow, channels: hwLatch.channels(), token: coreLatch.begin(), requireHighCoolingLatch: true) == .applied(targets: [0: 4800]))
-        let manualLow = FanTargetSpec.proportional(0.5)
-        #expect(coreLatch.apply(target: manualLow, channels: hwLatch.channels(), token: coreLatch.begin(), requireHighCoolingLatch: true) == .unsafeTemperature)
+        // 3. Single thermal safety rule: 65% rounding on 7199 RPM passes at 96°C (#409),
+        //    slowing/ratcheting downward while manual at 104°C is rejected, and missing actual RPM at 92°C fails closed (#406)
+        let hw7199 = MockFans(count: 1)
+        hw7199.replaceChannels([FanChannel(id: 0, minimum: 1200, maximum: 7199, actual: 2000, target: 0, manual: false)])
+        hw7199.peak = 96
+        let core7199 = FanControlCore(hardware: hw7199, attempts: 1, pause: {})
+        #expect(core7199.apply(ratio: 0.65, channels: hw7199.channels(), token: core7199.begin()) == .applied(targets: [0: 4679]))
+
+        // Ratcheting downward from 7000 -> 6800 at 104°C is rejected
+        hw7199.replaceChannels([FanChannel(id: 0, minimum: 1200, maximum: 7199, actual: 7000, target: 7000, manual: true)])
+        hw7199.peak = 104
+        #expect(core7199.apply(ratio: 6800.0 / 7199.0, channels: hw7199.channels(), token: core7199.begin()) == .unsafeTemperature)
+
+        // Missing actual RPM even at 92°C (< 95°C) returns .missingSensor (#406)
+        let hwNil92 = MockFans(count: 1)
+        hwNil92.peak = 92
+        hwNil92.changeTelemetry(actual: nil)
+        let coreNil92 = FanControlCore(hardware: hwNil92, attempts: 1, pause: {})
+        #expect(coreNil92.apply(ratio: 0.5, channels: hwNil92.channels(), token: coreNil92.begin()) == .missingSensor)
+
+        // Fan 0 accelerating to 5800 RPM during initial temperature read aborts BEFORE writing 4800 (#403)
+        let hwFan0Race = MockFans(count: 1) // max 6000, actual 2000
+        hwFan0Race.peak = 96
+        hwFan0Race.onTemperature = {
+            var chs = hwFan0Race.channels()
+            chs[0].actual = 5800
+            hwFan0Race.replaceChannels(chs)
+        }
+        let coreFan0Race = FanControlCore(hardware: hwFan0Race, attempts: 1, pause: {})
+        #expect(coreFan0Race.apply(ratio: 0.8, channels: hwFan0Race.channels(), token: coreFan0Race.begin()) == .unsafeTemperature)
+        #expect(!hwFan0Race.events.contains { $0.hasPrefix("set/0/") })
 
         // 4. Missing actual RPM at 96°C returns .missingSensor (never .unsafeTemperature #384)
         let hwNilActual = MockFans(count: 1)
@@ -746,48 +794,45 @@ struct FanControlTests {
         #expect(mgrTransient.isPolling)
         mgrTransient.setThermalBoostEnabled(false)
 
-        // 8. Selecting Curve while Medium is in-flight restores fans if Curve temperature read fails (#370)
+        // 8. Selecting Curve while Medium is in-flight restores fans after real write + Curve temperature failure (#370, #414)
         let hwCurveRace = MockFans(count: 1)
         let wroteFan = DispatchSemaphore(value: 0)
         let resumeVerify = DispatchSemaphore(value: 0)
         hwCurveRace.onSet = { id in
-            if id == 0 { wroteFan.signal(); _ = resumeVerify.wait(timeout: .now() + 2) }
+            if id == 0 {
+                DispatchQueue.global().async {
+                    wroteFan.signal()
+                }
+                _ = resumeVerify.wait(timeout: .now() + 2)
+            }
         }
         let mgrCurveRace = try await ready(hwCurveRace)
         mgrCurveRace.selectMedium()
         try await wait { wroteFan.wait(timeout: .now()) == .success }
         hwCurveRace.noTemperature = true
         mgrCurveRace.selectCurve()
+        mgrCurveRace.selectCurve() // Repeated click MUST NOT drop restoration ownership (#400)
         resumeVerify.signal()
-        try await wait { !mgrCurveRace.isBusy && mgrCurveRace.mode == .system }
+        try await wait { !mgrCurveRace.isBusy && mgrCurveRace.mode == .system && hwCurveRace.events.contains("auto/0") }
         #expect(hwCurveRace.channels().allSatisfy { $0.manual == false })
 
-        // 9. selectCurve() MUST NOT cancel an in-flight emergency safety restoration (#366)
+        // 9. selectCurve() MUST NOT cancel an in-flight emergency safety restoration (#366, #414)
         let hwEmerg = MockFans(count: 1)
-        let restoreStarted = DispatchSemaphore(value: 0)
-        let releaseRestore = DispatchSemaphore(value: 0)
         let mgrEmerg = try await ready(hwEmerg)
         hwEmerg.peak = 70
         mgrEmerg.selectMedium()
         try await wait { mgrEmerg.mode == .medium && !mgrEmerg.isBusy }
         hwEmerg.noTemperature = true
-        hwEmerg.onTemperature = nil
-        // Trigger emergency missing-sensor restore while blocking restoreAuto briefly via failRestoreID
         hwEmerg.failRestoreID = 0
         mgrEmerg.poll()
-        try await wait { mgrEmerg.safetyTripped }
-        // Even while safetyTripped and restoring, selectCurve() must NOT hijack or leave fans manual
+        try await wait { mgrEmerg.safetyTripped && mgrEmerg.mode == .unknown }
         hwEmerg.noTemperature = false
         hwEmerg.failRestoreID = nil
         mgrEmerg.selectCurve()
-        try await wait { !mgrEmerg.isBusy }
-        if mgrEmerg.mode == .unknown {
-            mgrEmerg.selectSystem()
-            try await wait { mgrEmerg.mode == .system && !mgrEmerg.isBusy }
-        }
-        #expect(mgrEmerg.mode == .system)
+        #expect(mgrEmerg.mode == .unknown) // blocked until confirmed automatic
+        mgrEmerg.selectSystem()
+        try await wait { mgrEmerg.mode == .system && !mgrEmerg.isBusy }
         #expect(hwEmerg.channels().allSatisfy { $0.manual == false })
-        _ = (restoreStarted, releaseRestore)
 
         // 10. Multi-fan M4 Pro delayed Ftst clearing: restoreAuto returns false while Ftst settles,
         //     yet restore(fans:) succeeds once autoIsConfirmed confirms F0Md=0, F1Md=0, Ftst=0.
@@ -820,6 +865,197 @@ struct FanControlTests {
         #expect(delayedCore.restore(fans: [0, 1]) == true)
     }
 
+    @Test @MainActor func round19RootRuleNoLatchBlockAt80To94HotNudgeCurveAndOwnership() async throws {
+        // 1. Refused Medium at 96°C MUST NOT latch safetyTripped; Medium works immediately at 94°C/85°C,
+        //    and after a missing-sensor trip at 85°C, 60% slider works as soon as valid samples return (#388)
+        let hw1 = MockFans(count: 2)
+        hw1.actualFollowsTarget = true
+        let mgr1 = try await ready(hw1)
+        hw1.peak = 96
+        mgr1.selectMedium()
+        try await wait { !mgr1.isBusy && mgr1.errorMessage != nil }
+        #expect(mgr1.mode == .system)
+        #expect(!mgr1.safetyTripped)
+        hw1.peak = 94
+        mgr1.selectMedium()
+        try await wait { !mgr1.isBusy && mgr1.mode == .medium }
+
+        // Warming Medium (50%) from 70°C to 96°C with Auto-Boost off MUST revert to System (never stay pinned slow!)
+        hw1.peak = 96
+        mgr1.poll()
+        try await wait { !mgr1.isBusy && mgr1.mode == .system && mgr1.safetyTripped }
+
+        // After missing-sensor trip at 85°C, valid 60% slider works immediately at 85°C without waiting for <80°C (#388)
+        hw1.peak = 85
+        mgr1.setManual(rpm: mgr1.rpm(forPercent: 60))
+        try await wait { !mgr1.isBusy && mgr1.mode == .manual }
+        #expect(!mgr1.safetyTripped)
+        mgr1.selectSystem()
+        try await wait { !mgr1.isBusy && mgr1.mode == .system }
+
+        // 2. Nudging already-manual 70% -> 71% (+78 RPM) at 96°C AND editing unrelated Curve node at 96°C succeed (#394, #405)
+        let m4 = MockFans(count: 2)
+        m4.replaceChannels([
+            FanChannel(id: 0, minimum: 2317, maximum: 7826, actual: 4914, target: 4914, manual: false),
+            FanChannel(id: 1, minimum: 2317, maximum: 7826, actual: 5349, target: 5349, manual: false),
+        ])
+        m4.actualFollowsTarget = true
+        m4.peak = 96
+        let m4Mgr = try await ready(m4)
+        m4Mgr.setManual(rpm: m4Mgr.rpm(forPercent: 70))
+        try await wait { !m4Mgr.isBusy && m4Mgr.mode == .manual }
+        m4Mgr.setManual(rpm: m4Mgr.rpm(forPercent: 71))
+        try await wait { !m4Mgr.isBusy && m4Mgr.mode == .manual && Int(m4Mgr.targetRPM) == 5556 }
+        #expect(!m4Mgr.safetyTripped)
+
+        // Unrelated Curve node edit while Curve holds 75% (4500 RPM) at 96°C stays in Curve (#405)
+        let hwCurve = MockFans(count: 1) // max 6000
+        hwCurve.actualFollowsTarget = true
+        hwCurve.peak = 96
+        hwCurve.cpuAverage = 78 // default curve -> ~75% (4500 RPM)
+        let curveMgr = try await ready(hwCurve)
+        curveMgr.selectCurve()
+        try await wait { !curveMgr.isBusy && curveMgr.mode == .curve }
+        let firstNodeID = curveMgr.curveProfile.nodes[0].id
+        curveMgr.updateCurveNode(id: firstNodeID, tempC: 47)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(curveMgr.mode == .curve)
+        #expect(!curveMgr.safetyTripped)
+        curveMgr.selectSystem()
+        try await wait { !curveMgr.isBusy && curveMgr.mode == .system }
+
+        // 3. Turning Auto-Boost OFF while a newly selected Medium is pending does NOT cancel Medium (#390)
+        let hwToggle = MockFans(count: 1)
+        let medStarted = DispatchSemaphore(value: 0)
+        let medRelease = DispatchSemaphore(value: 0)
+        let mgrToggle = FanManager(hardware: hwToggle, start: false, thermalBoostConfig: .defaultConfig)
+        mgrToggle.checkHelper()
+        try await wait { mgrToggle.fanCount == 1 && mgrToggle.isHelperReady }
+        hwToggle.peak = 92
+        mgrToggle.poll()
+        try await wait { !mgrToggle.isBusy && mgrToggle.mode == .thermalBoost }
+        hwToggle.onSet = { _ in
+            DispatchQueue.global().async { medStarted.signal() }
+            _ = medRelease.wait(timeout: .now() + 2)
+        }
+        mgrToggle.selectMedium()
+        try await wait { medStarted.wait(timeout: .now()) == .success }
+        mgrToggle.setThermalBoostEnabled(false)
+        medRelease.signal()
+        try await wait { !mgrToggle.isBusy && mgrToggle.mode == .medium }
+        hwToggle.onSet = nil
+        mgrToggle.selectSystem()
+        try await wait { !mgrToggle.isBusy && mgrToggle.mode == .system }
+
+        // 4. Boost preserves High's faster Fan 1 across RPM edits (#401), updates live Curve demand (#402),
+        //    survives transient 106°C spike during boost (#391, #411), holds 100°C trigger safely at 95.0°C (#393),
+        //    and avoids hot-floor oscillation between 94.9°C and 95.1°C (#410)
+        let hwBoost = MockFans(count: 2) // [6000, 7000]
+        hwBoost.actualFollowsTarget = true
+        let mgrBoost = FanManager(hardware: hwBoost, start: false, thermalBoostConfig: FanThermalBoostConfig(isEnabled: true, triggerTempC: 90, targetRPM: 5000))
+        mgrBoost.checkHelper()
+        try await wait { mgrBoost.fanCount == 2 && mgrBoost.isHelperReady }
+        hwBoost.peak = 70
+        mgrBoost.selectHigh()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .high }
+        hwBoost.peak = 92
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        #expect(hwBoost.channels().map(\.target) == [5000, 5600])
+        mgrBoost.setThermalBoostTargetRPM(5250)
+        try await wait { !mgrBoost.isBusy && hwBoost.channels().map(\.target) == [5250, 5600] } // Fan 1 STILL 5600 (#401)!
+
+        // Single 106°C spike during boost -> re-boosts at 92°C -> cools to 84°C -> STILL restores High (#391, #411)!
+        hwBoost.peak = 106
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .system }
+        hwBoost.peak = 92
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        hwBoost.peak = 84
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .high }
+
+        // Curve demand rising to 100% at 97°C overrides 5000 RPM boost (#402)
+        mgrBoost.setThermalBoostTargetRPM(5000)
+        hwBoost.peak = 70; hwBoost.cpuAverage = 70
+        mgrBoost.selectCurve()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .curve }
+        hwBoost.peak = 92; hwBoost.cpuAverage = 70
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        hwBoost.peak = 99; hwBoost.cpuAverage = 97
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && hwBoost.channels().map(\.target) == [6000, 7000] }
+
+        // Trigger 100°C (release 95°C) with Medium does NOT trip overheating at 95.0°C (#393)
+        hwBoost.peak = 70
+        mgrBoost.selectMedium()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .medium }
+        mgrBoost.setThermalBoostTriggerTemp(100)
+        mgrBoost.setThermalBoostTargetRPM(7000)
+        hwBoost.peak = 101
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        hwBoost.peak = 95.0
+        mgrBoost.poll()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(mgrBoost.mode == .thermalBoost)
+        #expect(!mgrBoost.safetyTripped)
+        hwBoost.peak = 94.0
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .medium }
+
+        // Hot-floor hysteresis: alternating 95.1°C and 94.9°C with 3000 RPM boost emits ZERO extra writes (#410)
+        mgrBoost.selectSystem()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .system }
+        mgrBoost.setThermalBoostTriggerTemp(90)
+        mgrBoost.setThermalBoostTargetRPM(3000)
+        hwBoost.changeTelemetry(actual: 2000)
+        hwBoost.peak = 95.1
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        let writesAtFloor = hwBoost.events.filter { $0.hasPrefix("set/") }.count
+        for t in [94.9, 95.1, 94.9, 95.1] {
+            hwBoost.peak = t
+            mgrBoost.poll()
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(hwBoost.events.filter { $0.hasPrefix("set/") }.count == writesAtFloor)
+
+        // External target bump to 5800 RPM at 96°C during 4800 boost restores System instead of lying (#404)
+        var bumped = hwBoost.channels()
+        bumped[0].target = 5800; bumped[0].actual = 5800
+        hwBoost.replaceChannels(bumped)
+        hwBoost.peak = 96
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .system }
+
+        // 5. Shrunk channel list [F0(manual: false)] during 2-fan High STILL restores auto/1 (#398)
+        mgrBoost.setThermalBoostEnabled(false)
+        hwBoost.replaceChannels(MockFans(count: 2).channels())
+        hwBoost.peak = 70
+        mgrBoost.selectHigh()
+        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .high }
+        let auto1Before = hwBoost.events.filter { $0 == "auto/1" }.count
+        hwBoost.replaceChannels([FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 2000, target: 2000, manual: false)])
+        mgrBoost.poll()
+        try await wait { !mgrBoost.isBusy && hwBoost.events.filter { $0 == "auto/1" }.count > auto1Before }
+
+        // 6. Transient helperVersion == 0 with isHelperBinaryPresent = true keeps bounded background recovery (#392, #395, #407)
+        let hwRec = MockFans(count: 2)
+        hwRec.isHelperBinaryPresent = true
+        let mgrRec = FanManager(hardware: hwRec, start: false, thermalBoostConfig: .defaultConfig)
+        mgrRec.checkHelper()
+        try await wait { mgrRec.fanCount == 2 && mgrRec.isHelperReady }
+        hwRec.version = 0
+        mgrRec.checkHelper()
+        try await wait { !mgrRec.isHelperReady }
+        #expect(mgrRec.isPolling) // background recovery timer stays alive!
+        mgrRec.setThermalBoostEnabled(false)
+        #expect(!mgrRec.isPolling)
+    }
+
     /// Gated live-hardware end-to-end proof (runs ONLY when `HYPERMAC_LIVE_FAN_TEST=1` is set).
     /// Exercises real `FanManager` + `FanControlCore` + `SMCFanHardware` + `FanSafetyTemperatureReader`
     /// + installed privileged helper against physical Mac fans, always restoring automatic control on exit.
@@ -831,28 +1067,34 @@ struct FanControlTests {
             private let lock = NSLock()
             private var _setCount = 0
             private var _restoreCount = 0
-            var setCount: Int { lock.lock(); defer { lock.unlock() }; return _setCount }
-            var restoreCount: Int { lock.lock(); defer { lock.unlock() }; return _restoreCount }
-            func channels() -> [FanChannel] { inner.channels() }
-            func helperVersion() -> Int { inner.helperVersion() }
-            func temperature() -> FanThermalSample? { inner.temperature() }
+            var isHelperBinaryPresent: Bool { inner.isHelperBinaryPresent }
+            var setCount: Int { lock.withLock { _setCount } }
+            var restoreCount: Int { lock.withLock { _restoreCount } }
+            func channels() -> [FanChannel] { lock.withLock { inner.channels() } }
+            func helperVersion() -> Int { lock.withLock { inner.helperVersion() } }
+            func temperature() -> FanThermalSample? { lock.withLock { inner.temperature() } }
             func setRPM(_ rpm: Int, fan: Int) -> Result<Void, FanWriteFailure> {
-                lock.lock(); _setCount += 1; lock.unlock()
-                return inner.setRPM(rpm, fan: fan)
+                lock.withLock {
+                    _setCount += 1
+                    return inner.setRPM(rpm, fan: fan)
+                }
             }
             func restoreAuto(fan: Int) -> Bool {
-                lock.lock(); _restoreCount += 1; lock.unlock()
-                return inner.restoreAuto(fan: fan)
+                lock.withLock {
+                    _restoreCount += 1
+                    return inner.restoreAuto(fan: fan)
+                }
             }
-            func autoIsConfirmed(fans: [Int]) -> Bool { inner.autoIsConfirmed(fans: fans) }
+            func autoIsConfirmed(fans: [Int]) -> Bool { lock.withLock { inner.autoIsConfirmed(fans: fans) } }
         }
 
         func formatChannels(_ chs: [FanChannel]) -> String {
             chs.map { ch in
                 let md = ch.manual.map { $0 ? "1" : "0" } ?? "nil"
-                let tg = ch.target.map { String(format: "%.0f", $0) } ?? "nil"
-                let ac = ch.actual.map { String(format: "%.0f", $0) } ?? "nil"
-                return "F\(ch.id)(Md=\(md),Tg=\(tg),Ac=\(ac),Max=\(Int(ch.maximum)))"
+                let tg = ch.target.flatMap { $0.isFinite ? String(format: "%.0f", $0) : nil } ?? "nil"
+                let ac = ch.actual.flatMap { $0.isFinite ? String(format: "%.0f", $0) : nil } ?? "nil"
+                let mx = ch.maximum.isFinite ? String(format: "%.0f", ch.maximum) : "nil"
+                return "F\(ch.id)(Md=\(md),Tg=\(tg),Ac=\(ac),Max=\(mx))"
             }.joined(separator: " ")
         }
 
@@ -885,18 +1127,19 @@ struct FanControlTests {
 
         // 1. Trigger Auto-Boost and verify steady-state across 5 polls with ZERO repeated writes
         manager.poll()
-        try await wait { manager.mode == .thermalBoost && !manager.isBusy }
+        try await wait { manager.mode == .thermalBoost && !manager.isBusy && !manager.isPollInFlight }
         let writesAfterBoost = liveHW.setCount
         for idx in 1...5 {
             try await Task.sleep(nanoseconds: 500_000_000)
             manager.poll()
-            try await wait { !manager.isBusy }
+            try await wait { !manager.isPollInFlight && !manager.isBusy }
             let chs = liveHW.channels()
             let sample = liveHW.temperature()
             print("LIVE_FAN BOOST_POLL_\(idx) mode=\(manager.mode) peak=\(String(format: "%.1f", sample?.peak ?? -1))C writes=\(liveHW.setCount) \(formatChannels(chs))")
             #expect(manager.mode == .thermalBoost)
             #expect(chs.allSatisfy { $0.manual == true })
             #expect(chs.allSatisfy { ch in
+                guard ch.maximum.isFinite else { return false }
                 let expected = min(7000.0, ch.maximum)
                 return ch.target.map { abs($0 - expected) <= 10 } == true
             })
@@ -908,10 +1151,10 @@ struct FanControlTests {
         let highTrigger = min(FanThermalBoostConfig.maxTriggerTempC, ceil(currentPeak + 10.0))
         if currentPeak <= highTrigger - FanThermalBoostConfig.defaultHysteresisC {
             manager.setThermalBoostTriggerTemp(highTrigger)
-            try await wait { manager.mode == .system && !manager.isBusy }
+            try await wait { manager.mode == .system && !manager.isBusy && !manager.isPollInFlight }
         } else {
             manager.setThermalBoostEnabled(false)
-            try await wait { manager.mode == .system && !manager.isBusy }
+            try await wait { manager.mode == .system && !manager.isBusy && !manager.isPollInFlight }
         }
         let afterRelease = liveHW.channels()
         print("LIVE_FAN AFTER_RELEASE mode=\(manager.mode) \(formatChannels(afterRelease))")
@@ -919,18 +1162,18 @@ struct FanControlTests {
 
         // 3. Manual slider adjustment (with Auto-Boost disabled) holds steady across 3 polls without self-tripping
         manager.setThermalBoostEnabled(false)
-        try await wait { !manager.isBusy }
+        try await wait { !manager.isBusy && !manager.isPollInFlight }
         let preSlider = liveHW.channels()
         let maxActual = preSlider.compactMap(\.actual).max() ?? 0
-        let maxCap = preSlider.map(\.maximum).min() ?? 7000
+        let maxCap = preSlider.map(\.maximum).filter(\.isFinite).min() ?? 7000
         let pct70RPM = maxCap * 0.70
         let sliderRPM = (pct70RPM >= maxActual + 150) ? pct70RPM : min(maxCap, max(maxCap * 0.80, maxActual + 200))
         manager.setManual(rpm: sliderRPM)
-        try await wait { manager.mode == .manual && !manager.isBusy }
+        try await wait { manager.mode == .manual && !manager.isBusy && !manager.isPollInFlight }
         for idx in 1...3 {
             try await Task.sleep(nanoseconds: 500_000_000)
             manager.poll()
-            try await wait { !manager.isBusy }
+            try await wait { !manager.isPollInFlight && !manager.isBusy }
             let chs = liveHW.channels()
             let sample = liveHW.temperature()
             print("LIVE_FAN SLIDER_POLL_\(idx) mode=\(manager.mode) target=\(Int(manager.targetRPM)) peak=\(String(format: "%.1f", sample?.peak ?? -1))C \(formatChannels(chs))")
@@ -941,7 +1184,7 @@ struct FanControlTests {
 
         // 4. Final restore to automatic control verified on all channels
         manager.selectSystem()
-        try await wait { manager.mode == .system && !manager.isBusy }
+        try await wait { manager.mode == .system && !manager.isBusy && !manager.isPollInFlight }
         let finalAuto = liveHW.channels()
         print("LIVE_FAN FINAL_AUTO mode=\(manager.mode) \(formatChannels(finalAuto))")
         #expect(finalAuto.allSatisfy { $0.manual == false })

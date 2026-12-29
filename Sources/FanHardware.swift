@@ -43,6 +43,13 @@ final class SMCFanHardware: FanHardware, @unchecked Sendable {
     private let runner = FanCommandRunner()
     // Accessed exclusively by FanManager's serial queue.
     private let thermal = FanSafetyTemperatureReader()
+    private let capLock = NSLock()
+    private var knownModeFans: Set<Int> = []
+    private var knownHasFtst = false
+
+    var isHelperBinaryPresent: Bool {
+        FileManager.default.isExecutableFile(atPath: PrivilegedHelper.powerPath)
+    }
 
     static func decodeRPM(_ bytes: [UInt8]) -> Double? {
         let value: Double
@@ -65,13 +72,33 @@ final class SMCFanHardware: FanHardware, @unchecked Sendable {
         }
         return natural
     }
+    private func usesModeKey(for fan: Int) -> Bool {
+        if PlatformArch.isAppleSilicon { return true }
+        let alreadyKnown: Bool = capLock.withLock { knownModeFans.contains(fan) }
+        if alreadyKnown { return true }
+        if smc.keyExists("F\(fan)Md") {
+            capLock.withLock { _ = knownModeFans.insert(fan) }
+            return true
+        }
+        // Only treat as Intel F*Mn-only when F*Mn is confirmed 2-byte fpe2 (never 4-byte float).
+        if let mnBytes = smc.readKeyBytes("F\(fan)Mn"), mnBytes.count == 2 {
+            return false
+        }
+        return true
+    }
+    private func probeFtstPresence() {
+        if smc.keyExists("Ftst") {
+            capLock.withLock { knownHasFtst = true }
+        }
+    }
     func channels() -> [FanChannel] {
         guard let count = smc.readKeyBytes("FNum")?.first else { return [] }
+        probeFtstPresence()
         return (0..<min(Int(count), 4)).map { id in
-            let hasMode = smc.keyExists("F\(id)Md")
+            let useMode = usesModeKey(for: id)
             let liveMin = rpm("F\(id)Mn") ?? .nan
             let maxVal = rpm("F\(id)Mx") ?? .nan
-            if hasMode {
+            if useMode {
                 return FanChannel(
                     id: id,
                     minimum: liveMin,
@@ -81,7 +108,7 @@ final class SMCFanHardware: FanHardware, @unchecked Sendable {
                     manual: smc.readKeyBytes("F\(id)Md")?.first.map { $0 != 0 }
                 )
             } else {
-                // Intel Macs without F*Md (e.g. Intel MacBook Air): clamp F*Mn above natural baseline.
+                // Intel Macs without F*Md (2-byte fpe2 only): clamp F*Mn above natural baseline.
                 let baseline = savedNaturalMin(for: id, liveMin: liveMin, maxRPM: maxVal)
                 let clampedUp = liveMin.isFinite && baseline.isFinite && (liveMin > baseline + 5)
                 return FanChannel(
@@ -119,15 +146,20 @@ final class SMCFanHardware: FanHardware, @unchecked Sendable {
         return result.success && result.text.contains("FAN_AUTO_OK")
     }
     func autoIsConfirmed(fans: [Int]) -> Bool {
+        probeFtstPresence()
         let modesOK = fans.allSatisfy { id in
-            if smc.keyExists("F\(id)Md") {
+            if usesModeKey(for: id) {
                 return smc.readKeyBytes("F\(id)Md")?.first == 0
             }
             guard let liveMin = rpm("F\(id)Mn"), let maxVal = rpm("F\(id)Mx") else { return false }
             let baseline = savedNaturalMin(for: id, liveMin: liveMin, maxRPM: maxVal)
             return abs(liveMin - baseline) <= 5
         }
+        let requiresFtst = capLock.withLock { knownHasFtst }
         let test = smc.readKeyBytes("Ftst")?.first
+        if requiresFtst {
+            return modesOK && test == 0
+        }
         return modesOK && (test == nil || test == 0)
     }
 }
