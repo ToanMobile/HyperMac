@@ -157,6 +157,8 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     internal var textBeforeCaretProviderOverride: ((FocusedElementIdentity?) -> String?)? = nil
 
     /// Single reused privateState source for the entire lifetime (avoids macOS memory leak).
+    private struct UncheckedAXBox: @unchecked Sendable { let el: AXUIElement }
+    private var asyncWebWalkInFlightIdentity: FocusedElementIdentity? = nil
     private let eventSource: CGEventSource? = CGEventSource(stateID: .privateState)
     private let axSystemWide: AXUIElement = {
         let el = AXUIElementCreateSystemWide()
@@ -368,7 +370,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         lock.lock()
         session.resetContext()
         activeFocusIdentity = nil
-        cachedTarget = nil
+        if let cached = cachedTarget { cachedTarget = (cached.snapshot, 0) }
         modifierDetector = ModifierTapDetector(prev: held, armed: false, prevCapsLock: capsOn)
         activityHandler = checkActivityTransitionLocked()
         lock.unlock()
@@ -539,6 +541,16 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         return action
     }
 
+    private func hasNonEmptySelection(identity: FocusedElementIdentity?) -> Bool {
+        guard case .ax(let focused) = identity else { return false }
+        AXUIElementSetMessagingTimeout(focused, 0.03)
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeObj = rangeRef, CFGetTypeID(rangeObj) == AXValueGetTypeID() else { return false }
+        var range = CFRange(location: 0, length: 0)
+        return AXValueGetValue(rangeObj as! AXValue, .cfRange, &range) && range.length > 0
+    }
+
     private func readTextBeforeCaret(identity: FocusedElementIdentity?) -> String? {
         if case .appWindowResponder = identity {
             guard Thread.isMainThread else { return nil }
@@ -671,7 +683,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             return nil
         case .replace(let backspaces, let insert, let repostOriginalKey):
             if keyCode == 51, backspaces == 1, insert.isEmpty, !repostOriginalKey {
-                clearContext()
+                lock.lock(); let fixAuto = session.config.fixAutocomplete; lock.unlock()
+                let strat = fixAuto ? VietnameseTelexRules.autocompleteFix(for: target.bundleID, isHyperMacKeyWindow: target.isHyperMacKeyWindow) : .none
+                if strat != .none && hasNonEmptySelection(identity: target.identity) { clearContext() }
                 return pass
             }
             emitReplacement(
@@ -736,10 +750,15 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 let spotPID: pid_t? = (lowered == "com.apple.spotlight") ? focusedPID : nil
                 let isHyperMac = (lowered == "com.opensource.hypermac")
                 let webResult: (url: URL?, traversalComplete: Bool)
+                lock.lock()
+                let walkPending = (asyncWebWalkInFlightIdentity == identity)
+                lock.unlock()
                 if isHyperMac || spotPID != nil || VietnameseTelexRules.isRemoteDesktopClient(bid) {
                     webResult = (nil, true)
+                } else if walkPending {
+                    webResult = (nil, false)
                 } else {
-                    webResult = extractFocusedWebAreaURL(from: focusedEl)
+                    webResult = extractFocusedWebAreaURL(from: focusedEl, budgetSeconds: 0.035)
                 }
 
                 let effectiveURL: URL?
@@ -749,7 +768,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                     cacheComplete = true
                 } else if let cached,
                           cached.snapshot.identity == identity || (cached.snapshot.bundleID == bid && VietnameseTelexRules.isRemoteDesktopURL(cached.snapshot.webAreaURL)) {
-                    // Transient 30ms AX timeout: reuse last known URL for the same element or active
+                    // Transient AX timeout: reuse last known URL for the same element or active
                     // Remote Desktop browser session without dropping normal composition.
                     effectiveURL = cached.snapshot.webAreaURL
                     cacheComplete = false
@@ -770,6 +789,20 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                     lock.lock()
                     cachedTarget = (snapshot, now)
                     lock.unlock()
+                } else if !walkPending {
+                    lock.lock(); asyncWebWalkInFlightIdentity = identity; lock.unlock()
+                    let box = UncheckedAXBox(el: focusedEl)
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        guard let self else { return }
+                        let bgRes = self.extractFocusedWebAreaURL(from: box.el, budgetSeconds: 0.5)
+                        self.lock.lock()
+                        if self.asyncWebWalkInFlightIdentity == identity { self.asyncWebWalkInFlightIdentity = nil }
+                        if bgRes.traversalComplete && self.frontmostBundleID == bid {
+                            let bgSnap = FocusedTargetSnapshot(identity: identity, bundleID: bid, spotlightPID: spotPID, isHyperMacKeyWindow: isHyperMac, webAreaURL: bgRes.url, webAreaTraversalComplete: true)
+                            self.cachedTarget = (bgSnap, CFAbsoluteTimeGetCurrent())
+                        }
+                        self.lock.unlock()
+                    }
                 }
                 return snapshot
             }
@@ -797,13 +830,15 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
 
     /// Walks up at most 32 AX parent hops from the focused element to find an enclosing `AXWebArea`
     /// and reads its `AXURL` ONLY when `kAXRoleAttribute == "AXWebArea"` (never descendant links).
-    private func extractFocusedWebAreaURL(from element: AXUIElement) -> (url: URL?, traversalComplete: Bool) {
-        Self.extractWebAreaURL(
+    private func extractFocusedWebAreaURL(from element: AXUIElement, budgetSeconds: TimeInterval = 0.035) -> (url: URL?, traversalComplete: Bool) {
+        let deadline = CFAbsoluteTimeGetCurrent() + budgetSeconds
+        let remainingTimeout: () -> Float = { Float(max(0.002, min(0.03, deadline - CFAbsoluteTimeGetCurrent()))) }
+        return Self.extractWebAreaURL(
             startingAt: element,
             maxHops: Self.maxWebAreaParentHops,
-            deadline: CFAbsoluteTimeGetCurrent() + 0.06,
+            deadline: deadline,
             roleOf: { node in
-                AXUIElementSetMessagingTimeout(node, 0.03)
+                AXUIElementSetMessagingTimeout(node, remainingTimeout())
                 var roleRef: CFTypeRef?
                 let err = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef)
                 if err == .success {
@@ -815,7 +850,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 return (nil, false)
             },
             urlOf: { node in
-                AXUIElementSetMessagingTimeout(node, 0.03)
+                AXUIElementSetMessagingTimeout(node, remainingTimeout())
                 var urlRef: CFTypeRef?
                 let err = AXUIElementCopyAttributeValue(node, "AXURL" as CFString, &urlRef)
                 if err == .success {
@@ -825,14 +860,11 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 return (nil, false)
             },
             parentOf: { node in
-                AXUIElementSetMessagingTimeout(node, 0.03)
+                AXUIElementSetMessagingTimeout(node, remainingTimeout())
                 var parentRef: CFTypeRef?
                 let err = AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef)
                 if err == .success, let parentObj = parentRef, CFGetTypeID(parentObj) == AXUIElementGetTypeID() {
                     return ((parentObj as! AXUIElement), true)
-                }
-                if err == .attributeUnsupported || err == .noValue {
-                    return (nil, true)
                 }
                 return (nil, false)
             }

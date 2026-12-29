@@ -259,25 +259,25 @@ list_running_bundle_paths() {
 import AppKit
 guard let id = ProcessInfo.processInfo.environment["TARGET_BUNDLE_ID"] else { exit(0) }
 for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) where !app.isTerminated {
-    if let path = app.bundleURL?.path, !path.isEmpty { print(path) }
+    if let path = app.bundleURL?.path, !path.isEmpty { print("\(app.processIdentifier)\t\(path)") }
 }
 '
 }
 
 PRESENCELOCK_RUNNING_RAW="$(list_running_bundle_paths "com.local.PresenceLock")"
-PRESENCELOCK_RUNNING_PATHS=()
-while IFS= read -r p; do [ -n "$p" ] && PRESENCELOCK_RUNNING_PATHS+=("$p"); done <<< "$PRESENCELOCK_RUNNING_RAW"
+PRESENCELOCK_RUNNING_PATHS=(); PRESENCELOCK_RUNNING_PIDS=()
+while IFS=$'\t' read -r pid p; do [ -n "$p" ] && PRESENCELOCK_RUNNING_PIDS+=("$pid") && PRESENCELOCK_RUNNING_PATHS+=("$p"); done <<< "$PRESENCELOCK_RUNNING_RAW"
 HYPERMAC_RUNNING_RAW="$(list_running_bundle_paths "com.opensource.hypermac")"
-HYPERMAC_RUNNING_PATHS=()
-while IFS= read -r p; do [ -n "$p" ] && HYPERMAC_RUNNING_PATHS+=("$p"); done <<< "$HYPERMAC_RUNNING_RAW"
-DC_RUNNING_PATHS=()
+HYPERMAC_RUNNING_PATHS=(); HYPERMAC_RUNNING_PIDS=()
+while IFS=$'\t' read -r pid p; do [ -n "$p" ] && HYPERMAC_RUNNING_PIDS+=("$pid") && HYPERMAC_RUNNING_PATHS+=("$p"); done <<< "$HYPERMAC_RUNNING_RAW"
+DC_RUNNING_PATHS=(); DC_RUNNING_PIDS=()
 DC_ID=""
 REMOVE_LEGACY_DISPLAYCONTROL=false
 if [ -d /Applications/DisplayControl.app ]; then
     DC_ID="$(read_bundle_id /Applications/DisplayControl.app)"
     if [ "$DC_ID" = "com.local.DisplayControl" ]; then
         DC_RUNNING_RAW="$(list_running_bundle_paths "$DC_ID")"
-        while IFS= read -r p; do [ -n "$p" ] && DC_RUNNING_PATHS+=("$p"); done <<< "$DC_RUNNING_RAW"
+        while IFS=$'\t' read -r pid p; do [ -n "$p" ] && DC_RUNNING_PIDS+=("$pid") && DC_RUNNING_PATHS+=("$p"); done <<< "$DC_RUNNING_RAW"
         REMOVE_LEGACY_DISPLAYCONTROL=true
     elif [ "$DC_ID" = "com.opensource.hypermac" ]; then
         REMOVE_LEGACY_DISPLAYCONTROL=true
@@ -305,24 +305,25 @@ cleanup_on_install_failure() {
     elif [ "$SWAP_DONE" = "true" ]; then
         rm -rf /Applications/HyperMac.app 2>/dev/null || true
     fi
-    if [ "$HYPERMAC_STOPPED" = "true" ] || [ "$PRESENCELOCK_STOPPED" = "true" ] || [ "$DC_STOPPED" = "true" ]; then
-        sleep 2
-    fi
-    if [ "$HYPERMAC_STOPPED" = "true" ]; then
-        for p in "${HYPERMAC_RUNNING_PATHS[@]}"; do
-            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
+    relaunch_app_group() {
+        local stop_flag="$1"; shift
+        [ "$stop_flag" = "true" ] || return 0
+        local pids=() paths=() in_paths=false
+        for arg in "$@"; do
+            if [ "$arg" = "--" ]; then in_paths=true; continue; fi
+            if [ "$in_paths" = "true" ]; then paths+=("$arg"); else pids+=("$arg"); fi
         done
-    fi
-    if [ "$PRESENCELOCK_STOPPED" = "true" ]; then
-        for p in "${PRESENCELOCK_RUNNING_PATHS[@]}"; do
-            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
+        for _ in $(seq 1 20); do
+            local any_alive=false
+            for pid in "${pids[@]+"${pids[@]}"}"; do [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && any_alive=true; done
+            [ "$any_alive" = "false" ] && break
+            sleep 0.5
         done
-    fi
-    if [ "$DC_STOPPED" = "true" ]; then
-        for p in "${DC_RUNNING_PATHS[@]}"; do
-            [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true
-        done
-    fi
+        for p in "${paths[@]+"${paths[@]}"}"; do [ -e "$p" ] && open "$p" >/dev/null 2>&1 || true; done
+    }
+    relaunch_app_group "$HYPERMAC_STOPPED" "${HYPERMAC_RUNNING_PIDS[@]+"${HYPERMAC_RUNNING_PIDS[@]}"}" -- "${HYPERMAC_RUNNING_PATHS[@]+"${HYPERMAC_RUNNING_PATHS[@]}"}"
+    relaunch_app_group "$PRESENCELOCK_STOPPED" "${PRESENCELOCK_RUNNING_PIDS[@]+"${PRESENCELOCK_RUNNING_PIDS[@]}"}" -- "${PRESENCELOCK_RUNNING_PATHS[@]+"${PRESENCELOCK_RUNNING_PATHS[@]}"}"
+    relaunch_app_group "$DC_STOPPED" "${DC_RUNNING_PIDS[@]+"${DC_RUNNING_PIDS[@]}"}" -- "${DC_RUNNING_PATHS[@]+"${DC_RUNNING_PATHS[@]}"}"
 }
 trap cleanup_on_install_failure EXIT
 

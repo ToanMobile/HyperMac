@@ -344,8 +344,8 @@ public final class PresenceLockManager: ObservableObject {
                 self?.retirementGuard.markBlocked()
                 let path = app.bundleURL?.path
                 Task { @MainActor [weak self] in
-                    if let path, !path.isEmpty {
-                        self?.recordObservedStandalonePath(path)
+                    if let self, self.shouldPerformLegacyMigration, let path, !path.isEmpty {
+                        self.recordObservedStandalonePath(path)
                     }
                     self?.handleLateStandaloneLaunch()
                 }
@@ -363,8 +363,8 @@ public final class PresenceLockManager: ObservableObject {
                 }
                 let path = app.bundleURL?.path
                 Task { @MainActor [weak self] in
-                    if let path, !path.isEmpty {
-                        self?.recordObservedStandalonePath(path)
+                    if let self, self.shouldPerformLegacyMigration, let path, !path.isEmpty {
+                        self.recordObservedStandalonePath(path)
                     }
                     self?.handleStandaloneTerminatedNotification()
                 }
@@ -580,15 +580,17 @@ public final class PresenceLockManager: ObservableObject {
         markCompleteIfNoIndeterminate: Bool
     ) async -> Bool {
         let guardState = retirementGuard
+        let loginMgr = LaunchAtLoginManager.shared
         for path in loginItemPaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
-                  expectedLoginGeneration == nil || LaunchAtLoginManager.shared.currentGeneration == expectedLoginGeneration,
+                  expectedLoginGeneration == nil || loginMgr.currentGeneration == expectedLoginGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return false }
             let removed: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
                     guard guardState.canRetire(expectedGeneration: expectedGeneration),
+                          expectedLoginGeneration == nil || loginMgr.threadSafeGeneration == expectedLoginGeneration,
                           NSRunningApplication.runningApplications(
                             withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier
                           ).isEmpty else {
@@ -604,12 +606,13 @@ public final class PresenceLockManager: ObservableObject {
         for path in bundlePaths {
             guard isStarted,
                   migrationGeneration == expectedGeneration,
-                  expectedLoginGeneration == nil || LaunchAtLoginManager.shared.currentGeneration == expectedLoginGeneration,
+                  expectedLoginGeneration == nil || loginMgr.currentGeneration == expectedLoginGeneration,
                   !isBlockedByRunningStandalone,
                   !hasRunningStandaloneProvider() else { return false }
             let retired: Bool = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .utility).async {
                     guard guardState.canRetire(expectedGeneration: expectedGeneration),
+                          expectedLoginGeneration == nil || loginMgr.threadSafeGeneration == expectedLoginGeneration,
                           NSRunningApplication.runningApplications(
                             withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier
                           ).isEmpty else {
@@ -629,6 +632,7 @@ public final class PresenceLockManager: ObservableObject {
               markCompleteIfNoIndeterminate,
               isStarted,
               migrationGeneration == expectedGeneration,
+              expectedLoginGeneration == nil || loginMgr.currentGeneration == expectedLoginGeneration,
               !isBlockedByRunningStandalone,
               !hasRunningStandaloneProvider() else { return allRetired }
         PresenceLockMigration.markLoginMigrationCompleted(in: defaults)

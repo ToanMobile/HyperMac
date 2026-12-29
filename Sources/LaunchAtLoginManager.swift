@@ -14,8 +14,15 @@ public class LaunchAtLoginManager: ObservableObject {
     private let unregisterFn: @Sendable (String) -> Void
     private let checkStatusFn: @Sendable (String) -> Bool
     private let appPathProvider: @Sendable () -> String
-    private var operationGeneration: UInt64 = 0
+    private let generationLock = NSLock()
+    private nonisolated(unsafe) var _syncedGeneration: UInt64 = 0
+    private var operationGeneration: UInt64 = 0 {
+        didSet { generationLock.lock(); _syncedGeneration = operationGeneration; generationLock.unlock() }
+    }
     internal var currentGeneration: UInt64 { operationGeneration }
+    nonisolated internal var threadSafeGeneration: UInt64 {
+        generationLock.lock(); defer { generationLock.unlock() }; return _syncedGeneration
+    }
 
     private convenience init() {
         self.init(
