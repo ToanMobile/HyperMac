@@ -34,8 +34,13 @@ public final class FanManager: ObservableObject {
     private var lastAppliedCurvePercent: Double? = nil
 
     public var isAvailable: Bool { fanCount > 0 && !channels.isEmpty && channels.allSatisfy(\.hasValidRange) }
+    private var hasPendingPreBoostResume: Bool {
+        preBoostResumeMode != nil
+            && preBoostResumeMode != .system
+            && preBoostResumeRetriesRemaining > 0
+    }
     private var needsHelperOrFanRecovery: Bool {
-        thermalBoostConfig.isEnabled
+        (thermalBoostConfig.isEnabled || hasPendingPreBoostResume)
             && helperProbeRetriesRemaining > 0
             && (wasHelperReady || core.hardware.isHelperBinaryPresent)
             && (!isHelperReady || fanCount == 0)
@@ -219,7 +224,7 @@ public final class FanManager: ObservableObject {
         thermalBoostUserSuppressedUntilCool = false
         thermalBoostWriteBackoffUntil = 0
         if !enabled {
-            if !pendingStartupRestore { helperProbeRetriesRemaining = 0 }
+            if !pendingStartupRestore && !hasPendingPreBoostResume { helperProbeRetriesRemaining = 0 }
             // Never cancel an in-flight emergency restore or wipe its saved pre-boost mode (#492 + plan review).
             if isEmergencyRestoreInFlight {
                 syncPolling()
@@ -229,10 +234,10 @@ public final class FanManager: ObservableObject {
             let boostActiveOrPending = (mode == .thermalBoost && !isBusy && pendingDesiredMode == nil) || pendingDesiredMode == .thermalBoost
             if boostActiveOrPending {
                 if !restorePreBoostState(channels: channels, sample: nil) {
-                    selectSystemInternal(userInitiated: false, preservePreBoostMode: false)
+                    selectSystemInternal(userInitiated: false, preservePreBoostMode: !isHelperReady && hasPendingPreBoostResume)
                 }
             } else {
-                if pendingDesiredMode == nil && mode != .system && !isBusy {
+                if pendingDesiredMode == nil && mode != .system && mode != .unknown && !isBusy {
                     preBoostResumeMode = nil
                 }
                 boostEntryActualFloor = [:]
@@ -442,7 +447,8 @@ public final class FanManager: ObservableObject {
         for ch in list {
             guard let want = desiredMap[ch.id], let hwTarget = ch.target, hwTarget.isFinite else { return true }
             if abs(Int(hwTarget.rounded()) - want) > 5 { return true }
-            if let applied = appliedTargets[ch.id], abs(applied - want) > 5 { return true }
+            guard let applied = appliedTargets[ch.id] else { return true }
+            if abs(applied - want) > 5 { return true }
         }
         return false
     }
@@ -450,11 +456,20 @@ public final class FanManager: ObservableObject {
     private func hasAppliedTargetDrift(channels list: [FanChannel]) -> Bool {
         for ch in list {
             guard let hwTarget = ch.target, hwTarget.isFinite else { return true }
-            if let applied = appliedTargets[ch.id], abs(Int(hwTarget.rounded()) - applied) > 5 {
+            guard let applied = appliedTargets[ch.id] else { return true }
+            if abs(Int(hwTarget.rounded()) - applied) > 5 {
                 return true
             }
         }
         return false
+    }
+
+    private func recordPreBoostResumeFailure() {
+        preBoostResumeRetriesRemaining -= 1
+        preBoostResumeBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
+        if preBoostResumeRetriesRemaining <= 0 {
+            preBoostResumeMode = nil
+        }
     }
 
     /// Kích hoạt chế độ Đường cong nhiệt độ → tốc độ quạt (tự động điều tiết theo mẫu nhiệt thô mỗi 2.5s).
@@ -526,10 +541,11 @@ public final class FanManager: ObservableObject {
                       liveChannels.allSatisfy(\.hasValidRange),
                       let sample, sample.isFresh(at: now),
                       let sourceTemp = sample.temperature(for: source) else {
+                    if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                     if hadOverride {
                         self.safetyTripped = true
                         self.safetyTripCause = .missingSensor
-                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost)
+                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost && self.preBoostResumeMode != nil)
                     } else {
                         self.pendingDesiredMode = nil
                         self.hasTransientSafetyWarning = true
@@ -542,10 +558,11 @@ public final class FanManager: ObservableObject {
                 let desiredPct = profile.targetPercent(forTempC: sourceTemp)
                 let spec = FanTargetSpec.proportional(desiredPct / 100.0)
                 guard let targets = spec.resolveTargets(for: liveChannels) else {
+                    if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                     if hadOverride {
                         self.safetyTripped = true
                         self.safetyTripCause = .missingSensor
-                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost)
+                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost && self.preBoostResumeMode != nil)
                     } else {
                         self.pendingDesiredMode = nil
                         self.hasTransientSafetyWarning = true
@@ -592,10 +609,11 @@ public final class FanManager: ObservableObject {
                         self.syncPolling()
                     }
                 case .missingSensor:
+                    if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                     if hadOverride {
                         self.safetyTripped = true
                         self.safetyTripCause = .missingSensor
-                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost)
+                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost && self.preBoostResumeMode != nil)
                     } else {
                         self.pendingDesiredMode = nil
                         self.hasTransientSafetyWarning = true
@@ -604,10 +622,11 @@ public final class FanManager: ObservableObject {
                     self.errorMessage = tr("Không đọc được cảm biến nhiệt độ hoặc quạt: đang trả quạt về Hệ thống.",
                                            "Temperature or fan sensors unavailable: restoring automatic control.")
                 case let .unsafeTemperature(peak, limit):
+                    if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                     if hadOverride {
                         self.safetyTripped = true
                         self.safetyTripCause = .overheating
-                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost)
+                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: isRestoringPreBoost && self.preBoostResumeMode != nil)
                     } else {
                         self.pendingDesiredMode = nil
                         self.hasTransientSafetyWarning = true
@@ -741,11 +760,7 @@ public final class FanManager: ObservableObject {
                     case let .restoredAfterFailure(fan, reason):
                         self.mode = .system; self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
-                        if isRestoringPreBoost {
-                            self.preBoostResumeRetriesRemaining -= 1
-                            self.preBoostResumeBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
-                            if self.preBoostResumeRetriesRemaining <= 0 { self.preBoostResumeMode = nil }
-                        }
+                        if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
                         if desired == .thermalBoost {
                             self.thermalBoostWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
@@ -754,6 +769,7 @@ public final class FanManager: ObservableObject {
                     case .missingSensor:
                         self.mode = .system; self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
+                        if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
                         if hadActiveOverride {
                             self.safetyTripped = true
@@ -766,6 +782,7 @@ public final class FanManager: ObservableObject {
                     case .unsafeTemperature:
                         self.mode = .system; self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
+                        if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
                         if hadActiveOverride {
                             self.safetyTripped = true
@@ -778,11 +795,7 @@ public final class FanManager: ObservableObject {
                     case .unconfirmed, .missingSensorUnconfirmed, .unsafeTemperatureUnconfirmed:
                         self.mode = .unknown; self.appliedTargets = [:]; self.targetRPM = 0
                         if desired != .thermalBoost && !isRestoringPreBoost { self.preBoostResumeMode = nil }
-                        if isRestoringPreBoost && result == .unconfirmed {
-                            self.preBoostResumeRetriesRemaining -= 1
-                            self.preBoostResumeBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
-                            if self.preBoostResumeRetriesRemaining <= 0 { self.preBoostResumeMode = nil }
-                        }
+                        if isRestoringPreBoost { self.recordPreBoostResumeFailure() }
                         self.boostEntryActualFloor = [:]; self.hotFloorLatched = false
                         if result == .missingSensorUnconfirmed {
                             self.safetyTripped = true
@@ -859,12 +872,13 @@ public final class FanManager: ObservableObject {
             let list = core.hardware.channels()
             let version: Int? = list.isEmpty ? nil : core.hardware.helperVersion()
             let restoreIDs = Array(ownedIDs.union(list.map(\.id))).sorted()
+            let helperOK = (version ?? 0) >= PrivilegedHelper.requiredFanVersion
+            let skippedUnownedNoHelperRestore = restore && !restoreIDs.isEmpty && !helperOK && ownedIDs.isEmpty
             let confirmed: Bool?
             if restore && !restoreIDs.isEmpty {
-                let helperOK = (version ?? 0) >= PrivilegedHelper.requiredFanVersion
-                if !helperOK && core.hardware.autoIsConfirmed(fans: restoreIDs) {
-                    // Fresh install without helper yet while all known fans are already confirmed automatic (#379).
-                    confirmed = true
+                if skippedUnownedNoHelperRestore {
+                    // Never fight an external controller's manual fan or enter an endless .unknown loop when no helper is ready and HyperMac owns no fan (#379, #519, #531).
+                    confirmed = nil
                 } else {
                     confirmed = core.restore(fans: restoreIDs)
                 }
@@ -893,6 +907,18 @@ public final class FanManager: ObservableObject {
                         self.helperProbeRetriesRemaining = 5
                     }
                     self.helperProbeRetryAt = ProcessInfo.processInfo.systemUptime + 10
+                }
+                if skippedUnownedNoHelperRestore {
+                    self.confirmedAutoFanIDs.formUnion(list.filter { $0.manual == false }.map(\.id))
+                    if self.wasHelperReady || core.hardware.isHelperBinaryPresent {
+                        self.pendingStartupRestore = true
+                    } else {
+                        self.pendingStartupRestore = false
+                        self.helperProbeRetriesRemaining = 0
+                    }
+                } else if restore && list.isEmpty && !self.wasHelperReady && !core.hardware.isHelperBinaryPresent {
+                    self.pendingStartupRestore = false
+                    self.helperProbeRetriesRemaining = 0
                 }
                 if let confirmed { self.finishRestore(confirmed, confirmedIDs: restoreIDs) }
                 self.syncPolling()
@@ -1187,7 +1213,7 @@ public final class FanManager: ObservableObject {
                                     return
                                 }
                                 if !self.isHelperReady {
-                                    self.selectSystemInternal(userInitiated: false, preservePreBoostMode: false)
+                                    self.selectSystemInternal(userInitiated: false, preservePreBoostMode: self.hasPendingPreBoostResume)
                                     self.syncPolling()
                                     return
                                 }
@@ -1216,7 +1242,7 @@ public final class FanManager: ObservableObject {
                                         return
                                     }
                                     if !self.isHelperReady {
-                                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: false)
+                                        self.selectSystemInternal(userInitiated: false, preservePreBoostMode: self.hasPendingPreBoostResume)
                                         self.syncPolling()
                                         return
                                     }
@@ -1243,7 +1269,7 @@ public final class FanManager: ObservableObject {
                                             self.syncPolling()
                                             return
                                         }
-                                        // If request was refused (e.g. helper became unavailable #473), fall through to live safety check!
+                                        // If request was refused (e.g. helper became unavailable #473), fall through to hot-floor & live safety checks!
                                     } else if self.hasAppliedTargetDrift(channels: list) {
                                         // Only restore System on REAL external hardware drift (#404); if hardware still matches our
                                         // faster verified target (e.g. Curve eased or user pressed '-' at >=95°C), hold faster speed (#435, #438)!
@@ -1251,6 +1277,22 @@ public final class FanManager: ObservableObject {
                                         self.syncPolling()
                                         return
                                     }
+                                }
+                            }
+                            // Enforce boost-specific 80% hot-speed floor on retained live targets when peak >= 95°C (#523).
+                            if freshSample.peak >= FanControlCore.lowSpeedMaxSafeTempC {
+                                let meetsHotBoostFloor = zip(list, liveTargets).allSatisfy { ch, rpm in
+                                    let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
+                                    return rpm >= hotMin - 5
+                                }
+                                if !meetsHotBoostFloor {
+                                    self.safetyTripped = true
+                                    self.safetyTripCause = .overheating
+                                    self.selectSystemInternal(userInitiated: false, preservePreBoostMode: true)
+                                    self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.lowSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
+                                                           "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.lowSpeedMaxSafeTempC))°C): restoring automatic control.")
+                                    self.syncPolling()
+                                    return
                                 }
                             }
                         }
@@ -1366,8 +1408,9 @@ public final class FanManager: ObservableObject {
         }
     }
     @objc private func willSleep() { isSleeping = true; stopAndRestoreSync() }
-    @objc private func didWake() {
+    @objc func didWake() {
         isSleeping = false
+        confirmedAutoFanIDs = []
         pendingStartupRestore = true
         if wasHelperReady || core.hardware.isHelperBinaryPresent {
             helperProbeRetriesRemaining = 5

@@ -293,14 +293,17 @@ final class FanControlCore: @unchecked Sendable {
             }
             // Refresh live temperature and fan telemetry immediately before EVERY write (including Fan 0).
             let stepSample = hardware.temperature()
+            let now = ProcessInfo.processInfo.systemUptime
             let stepChannels = hardware.channels()
             guard stepChannels.count == liveInitial.count,
                   Set(stepChannels.map(\.id)) == Set(liveInitial.map(\.id)),
                   stepChannels.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
-            // For Auto-Boost, separate live actual floor increases (#487/#497) from temporary 80% hot floor (#479/#495).
-            let applyHotBoostFloor = enforceHotBoostFloor && (stepSample?.peak ?? 0) >= Self.lowSpeedMaxSafeTempC
+            // For Auto-Boost, gate hot floor on a fresh sample (#520), record live actual entry floor independently
+            // of temporary 80% hot floor (#487/#497/#521/#529), and preserve faster manual targets on hot jump (#530).
+            let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
+            let applyHotBoostFloor = enforceHotBoostFloor && (freshStepSample?.peak ?? 0) >= Self.lowSpeedMaxSafeTempC
             if applyHotBoostFloor {
                 activatedHotFloor = true
                 // Revalidate already-written channels against the mandatory 80% hot boost floor (#495).
@@ -308,7 +311,7 @@ final class FanControlCore: @unchecked Sendable {
                     let ch = stepChannels[w]
                     let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
                     if targets[w] < hotMin {
-                        return fail(verdict: .unsafeTemperature(peak: stepSample!.peak, limit: Self.lowSpeedMaxSafeTempC))
+                        return fail(verdict: .unsafeTemperature(peak: freshStepSample!.peak, limit: Self.lowSpeedMaxSafeTempC))
                     }
                 }
             }
@@ -317,15 +320,21 @@ final class FanControlCore: @unchecked Sendable {
                     let ch = stepChannels[rem]
                     if floorToLiveActual, let ac = ch.actual, ac.isFinite {
                         let floored = Int(min(max(ac.rounded(), ch.minimum), ch.maximum))
+                        raisedByActual[ch.id] = max(raisedByActual[ch.id] ?? 0, floored)
                         if floored > targets[rem] {
                             targets[rem] = floored
-                            raisedByActual[ch.id] = max(raisedByActual[ch.id] ?? 0, floored)
                         }
                     }
                     if applyHotBoostFloor {
                         let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
                         if hotMin > targets[rem] {
                             targets[rem] = hotMin
+                        }
+                        if ch.manual == true, let hwTarget = ch.target, hwTarget.isFinite {
+                            let liveMin = Int(min(max(hwTarget.rounded(), ch.minimum), ch.maximum))
+                            if liveMin > targets[rem] {
+                                targets[rem] = liveMin
+                            }
                         }
                     }
                 }
@@ -335,6 +344,7 @@ final class FanControlCore: @unchecked Sendable {
                     sample: stepSample,
                     targets: Array(targets[0..<idx]),
                     channels: Array(stepChannels[0..<idx]),
+                    now: now,
                     isWriteCheck: false
                 )
                 guard writtenVerdict == .safe else { return fail(verdict: writtenVerdict) }
@@ -343,6 +353,7 @@ final class FanControlCore: @unchecked Sendable {
                 sample: stepSample,
                 targets: Array(targets[idx...]),
                 channels: Array(stepChannels[idx...]),
+                now: now,
                 isWriteCheck: true
             )
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }

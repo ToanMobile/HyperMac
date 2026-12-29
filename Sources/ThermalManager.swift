@@ -197,6 +197,40 @@ enum FanSensorCatalogMerge {
             return k
         }
     }
+
+    /// Schedules supplementary SMC key discovery:
+    /// - Initial discovery always runs immediately (15s follow-up).
+    /// - Catalogued chip with 0 CPU keys retries every 15s without burning the supplementary budget.
+    /// - Missing catalog keys run 5 fast retries at 15s; afterwards, uncatalogued chips stop (#522)
+    ///   while catalogued chips continue low-frequency 60s discovery for late GPU/CPU/hotspot keys (#528).
+    static func supplementaryProbeDecision(
+        needsInitialDiscovery: Bool,
+        hasCPU: Bool,
+        knowsChipCatalog: Bool,
+        missingCatalogKeys: Bool,
+        supplementaryProbeCount: Int,
+        now: TimeInterval,
+        nextSupplementaryProbeAt: TimeInterval
+    ) -> (shouldProbe: Bool, incrementCount: Bool, nextInterval: TimeInterval) {
+        if needsInitialDiscovery {
+            return (true, false, 15)
+        }
+        guard now >= nextSupplementaryProbeAt else {
+            return (false, false, 15)
+        }
+        if !hasCPU && knowsChipCatalog {
+            return (true, false, 15)
+        }
+        if missingCatalogKeys && supplementaryProbeCount < 5 {
+            let nextCount = supplementaryProbeCount + 1
+            let nextInterval: TimeInterval = (nextCount >= 5 && knowsChipCatalog) ? 60 : 15
+            return (true, true, nextInterval)
+        }
+        if missingCatalogKeys && knowsChipCatalog {
+            return (true, false, 60)
+        }
+        return (false, false, 60)
+    }
 }
 
 /// Đọc nhiệt độ nhân CPU/GPU thật từ AppleSMC (kiểu `flt `) — cùng nguồn với Macs Fan Control / Stats.
@@ -449,26 +483,23 @@ private final class SMCTempReader {
         let knowsChipCatalog = PlatformArch.isIntel || Self.chipGeneration() != 0
         let catalogOrder = expectedCatalogOrder()
         let missingCatalogKeys = keys.count < catalogOrder.count
-        let shouldProbe: Bool
-        if needsInitialDiscovery {
-            shouldProbe = true
-        } else if !hasCPU && knowsChipCatalog {
-            // Keep retrying while 0 CPU keys have been found on a catalogued chip.
-            shouldProbe = now >= nextSupplementaryProbeAt
-        } else if missingCatalogKeys && supplementaryProbeCount < 5 && now >= nextSupplementaryProbeAt {
-            shouldProbe = true
-        } else {
-            shouldProbe = false
-        }
-        if shouldProbe {
+        let decision = FanSensorCatalogMerge.supplementaryProbeDecision(
+            needsInitialDiscovery: needsInitialDiscovery,
+            hasCPU: hasCPU,
+            knowsChipCatalog: knowsChipCatalog,
+            missingCatalogKeys: missingCatalogKeys,
+            supplementaryProbeCount: supplementaryProbeCount,
+            now: now,
+            nextSupplementaryProbeAt: nextSupplementaryProbeAt
+        )
+        if decision.shouldProbe {
             let found = discover()
-            let wasInitial = needsInitialDiscovery
             needsInitialDiscovery = false
             keys = FanSensorCatalogMerge.merge(existing: keys, newlyFound: found, catalogOrder: catalogOrder)
-            if !wasInitial && hasCPU {
+            if decision.incrementCount {
                 supplementaryProbeCount += 1
             }
-            nextSupplementaryProbeAt = now + 15
+            nextSupplementaryProbeAt = now + decision.nextInterval
         }
         var cpu: [SensorReading] = [], gpu: [SensorReading] = []
         var bat: Double = 0, nand: Double = 0, hot: Double = 0
