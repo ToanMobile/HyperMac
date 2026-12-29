@@ -196,8 +196,8 @@ final class FanControlCore: @unchecked Sendable {
                 if isWriteCheck {
                     guard let hwTarget = ch.target, hwTarget.isFinite else { return false }
                     let targetFloor = min(ch.maximum, hwTarget)
-                    // Anti-ratchet (-5 RPM) against verified setpoint; -200 RPM jitter allowance against tachometer (#437, #447).
-                    return Double(target) >= targetFloor - 5 && Double(target) >= clampedActual - 200
+                    // Reject any downward step below verified setpoint (zero cumulative ratchet #476) while keeping -200 RPM tachometer tolerance (#437, #447).
+                    return Double(target) >= targetFloor.rounded() && Double(target) >= clampedActual - 200
                 }
                 return Double(target) >= clampedActual - 200
             } else {
@@ -228,9 +228,17 @@ final class FanControlCore: @unchecked Sendable {
         channels: [FanChannel],
         token: UInt64,
         rollbackIDs: [Int]? = nil,
-        floorToLiveActual: Bool = false
+        floorToLiveActual: Bool = false,
+        enforceHotBoostFloor: Bool = false
     ) -> FanOperationResult {
-        apply(target: .proportional(ratio), channels: channels, token: token, rollbackIDs: rollbackIDs, floorToLiveActual: floorToLiveActual)
+        apply(
+            target: .proportional(ratio),
+            channels: channels,
+            token: token,
+            rollbackIDs: rollbackIDs,
+            floorToLiveActual: floorToLiveActual,
+            enforceHotBoostFloor: enforceHotBoostFloor
+        )
     }
 
     func apply(
@@ -238,7 +246,8 @@ final class FanControlCore: @unchecked Sendable {
         channels: [FanChannel],
         token: UInt64,
         rollbackIDs: [Int]? = nil,
-        floorToLiveActual: Bool = false
+        floorToLiveActual: Bool = false,
+        enforceHotBoostFloor: Bool = false
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
         let ids = Array(Set((rollbackIDs ?? []) + channels.map(\.id))).sorted()
@@ -285,14 +294,21 @@ final class FanControlCore: @unchecked Sendable {
                   stepChannels.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
-            // For System-originated Auto-Boost, re-floor remaining channels to live actual right before writing (#436, #444).
-            if floorToLiveActual {
+            // For Auto-Boost, re-floor remaining channels to live actual (System entry #436/#444) and 80% hot floor if >=95°C (#479).
+            let applyHotBoostFloor = enforceHotBoostFloor && (stepSample?.peak ?? 0) >= Self.lowSpeedMaxSafeTempC
+            if floorToLiveActual || applyHotBoostFloor {
                 for rem in idx..<stepChannels.count {
                     let ch = stepChannels[rem]
-                    if let ac = ch.actual, ac.isFinite {
+                    if floorToLiveActual, let ac = ch.actual, ac.isFinite {
                         let floored = Int(min(max(ac.rounded(), ch.minimum), ch.maximum))
                         if floored > targets[rem] {
                             targets[rem] = floored
+                        }
+                    }
+                    if applyHotBoostFloor {
+                        let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
+                        if hotMin > targets[rem] {
+                            targets[rem] = hotMin
                         }
                     }
                 }

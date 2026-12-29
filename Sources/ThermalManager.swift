@@ -40,7 +40,10 @@ fileprivate class AppleSiliconHIDReader {
         if let s = dlsym(handle, "IOHIDEventGetFloatValue") { fnGetFloat = unsafeBitCast(s, to: FnGetFloat.self) }
     }
 
+    fileprivate private(set) var lastReadHasOverTemp = false
+
     func readTemperatures() -> (cpuAvg: Double, cpuPeak: Double, gpuAvg: Double, battery: Double, nand: Double, hotspot: Double, sensors: [SensorReading]) {
+        lastReadHasOverTemp = false
         guard let create = fnCreate, let copyServ = fnCopyServices, let copyProp = fnCopyProperty,
               let copyEvt = fnCopyEvent, let getFloat = fnGetFloat else {
             return (0, 0, 0, 0, 0, 0, [])
@@ -87,6 +90,15 @@ fileprivate class AppleSiliconHIDReader {
             // takeRetainedValue() ensures ARC releases every IOHIDEvent at the end of each loop iteration!
             guard let evt = copyEvt(s, kIOHIDEventTypeTemperature, 0, 0)?.takeRetainedValue() else { continue }
             let temp = getFloat(evt, kIOHIDEventFieldTemperatureValue)
+            let isSafetySensor = name.hasPrefix("PMU tdie") || name.hasPrefix("PMU2 tdie")
+                || name.hasPrefix("pACC MTR Temp Sensor") || name.hasPrefix("eACC MTR Temp Sensor")
+                || name.hasPrefix("PMU tdev") || name.hasPrefix("PMU2 tdev")
+                || name.hasPrefix("GPU MTR Temp Sensor")
+                || name.contains("tcal") || name.hasPrefix("PMGR SOC Die Temp Sensor")
+            if isSafetySensor && temp >= 120.0 && temp < 200.0 {
+                // Any safety-contributing HID sensor >= 120°C (< 200°C) fails closed as overheating (#464, #469).
+                lastReadHasOverTemp = true
+            }
             guard temp > 15.0 && temp < 125.0 else { continue }
 
             if name.hasPrefix("PMU tdie") || name.hasPrefix("PMU2 tdie") {
@@ -229,6 +241,7 @@ enum FanSensorQuorum {
 private final class SMCTempReader {
     private var conn: io_connect_t = 0
     private var keys: [SMCSensorKey]?   // nil = chưa dò
+    private var discoveredByCode: [UInt32: SMCSensorKey] = [:]
     private var lastGood: [UInt32: Double] = [:]
     fileprivate var safetyOutcome: FanSafetySMCOutcome = .noSensors(hotspotPeak: nil)
 
@@ -382,8 +395,17 @@ private final class SMCTempReader {
 
     /// Đọc nhiệt độ CPU, GPU và cảm biến phụ trợ từ SMC (hỗ trợ cả Apple Silicon M1–M5 và Mac Intel).
     func read() -> (cpu: [SensorReading], gpu: [SensorReading], battery: Double, nand: Double, hotspot: Double) {
-        if keys == nil || (PlatformArch.isAppleSilicon && Self.chipGeneration() != 0 && !(keys?.contains(where: { $0.group == .cpu }) ?? false)) {
-            keys = discover()
+        let shouldProbe = (keys == nil)
+            || (PlatformArch.isAppleSilicon && Self.chipGeneration() != 0 && (
+                !(keys?.contains(where: { $0.group == .cpu }) ?? false)
+                || !(keys?.contains(where: { $0.group == .gpu }) ?? false)
+            ))
+        if shouldProbe {
+            // Merge discovered keys monotonically so transient discovery failures NEVER erase a previously known sensor group (#475).
+            for k in discover() {
+                discoveredByCode[k.code] = k
+            }
+            keys = Array(discoveredByCode.values)
         }
         var cpu: [SensorReading] = [], gpu: [SensorReading] = []
         var bat: Double = 0, nand: Double = 0, hot: Double = 0
@@ -476,6 +498,10 @@ final class FanSafetyTemperatureReader {
             return nil
         case let .noSensors(hotspotPeak):
             let (cpu, peak, gpu, _, _, hot, sensors) = hid.readTemperatures()
+            if hid.lastReadHasOverTemp {
+                // Any matched HID CPU/GPU/Board sensor >= 120°C (< 200°C) fails closed as overheating (#464, #469).
+                return FanThermalSample(peak: 120.0, timestamp: now, cpuAverage: 120.0, cpuPeak: 120.0, hotspot: 120.0)
+            }
             guard cpu > 0, peak > 0 else { return nil }
             // Include ALL individual HID sensors (CPU, GPU, and Board/hotspot) so an over-temp hotspot is never averaged away (#451).
             let sensorPeak = sensors.map(\.temp).max() ?? 0
