@@ -253,6 +253,13 @@ if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     fi
 fi
 
+# Stage copy BEFORE shutting down running apps so an unwritable /Applications or low disk space
+# fails cleanly without stopping the user's running HyperMac or PresenceLock.
+STAGE="/Applications/HyperMac.app.new.$$"
+BACKUP="/Applications/HyperMac.app.bak.$$"
+rm -rf "${STAGE}" "${BACKUP}"
+cp -R "${APP_DIR}" "${STAGE}"
+
 # Verify legacy DisplayControl.app before quitting/retiring (never delete by filename alone).
 REMOVE_LEGACY_DISPLAYCONTROL=false
 if [ -d /Applications/DisplayControl.app ]; then
@@ -265,17 +272,15 @@ fi
 
 graceful_quit_app "com.opensource.hypermac"
 graceful_quit_app "com.local.PresenceLock"
-STAGE="/Applications/HyperMac.app.new.$$"
-BACKUP="/Applications/HyperMac.app.bak.$$"
-rm -rf "${STAGE}" "${BACKUP}"
-cp -R "${APP_DIR}" "${STAGE}"
 if [ -e /Applications/HyperMac.app ] || [ -L /Applications/HyperMac.app ]; then
     mv /Applications/HyperMac.app "${BACKUP}"
 fi
 if ! mv "${STAGE}" /Applications/HyperMac.app; then
     if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
         mv "${BACKUP}" /Applications/HyperMac.app
+        open /Applications/HyperMac.app >/dev/null 2>&1 || true
     fi
+    rm -rf "${STAGE}" 2>/dev/null || true
     exit 1
 fi
 if [ "$REMOVE_LEGACY_DISPLAYCONTROL" = "true" ]; then

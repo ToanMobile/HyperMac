@@ -21,6 +21,7 @@ public final class PresenceLockManager: ObservableObject {
     @Published public var scheduleValidationError: String?
     @Published public private(set) var isInhibitedByHyperMac: Bool = false
     @Published public private(set) var inhibitReason: String?
+    @Published public private(set) var isMigratingLegacy: Bool = false
     @Published public private(set) var isBlockedByRunningStandalone: Bool = false
     @Published public private(set) var needsLaunchAtLoginConfirmation: Bool = false
     @Published public var isExpanded: Bool = false
@@ -34,7 +35,7 @@ public final class PresenceLockManager: ObservableObject {
     private let hasRunningStandaloneProvider: @MainActor () -> Bool
     private let intervalStoreForReload: CheckIntervalStoring?
     private let scheduleStoreForReload: ActiveScheduleStoring?
-    private var pendingConfirmationLegacyBundlePath: String = ""
+    private var pendingConfirmationLegacyBundlePaths: [String] = []
     private var cancellables: Set<AnyCancellable> = []
     private var deviceObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -205,7 +206,7 @@ public final class PresenceLockManager: ObservableObject {
 
         hasCameraHardware = cameraHardwareProvider()
 
-        guard isStarted, isFeatureEnabled, hasCameraHardware, !isBlockedByRunningStandalone else {
+        guard isStarted, isFeatureEnabled, hasCameraHardware, !isBlockedByRunningStandalone, !isMigratingLegacy else {
             monitor.stop()
             return
         }
@@ -222,6 +223,7 @@ public final class PresenceLockManager: ObservableObject {
                   self.isFeatureEnabled,
                   self.hasCameraHardware,
                   !self.isBlockedByRunningStandalone,
+                  !self.isMigratingLegacy,
                   !self.isInhibitedByHyperMac,
                   !self.userManuallyPaused else {
                 return
@@ -234,7 +236,7 @@ public final class PresenceLockManager: ObservableObject {
             }
 
             guard !Task.isCancelled, self.transitionGeneration == gen else { return }
-            if !self.isStarted || !self.isFeatureEnabled || !self.hasCameraHardware || self.isBlockedByRunningStandalone {
+            if !self.isStarted || !self.isFeatureEnabled || !self.hasCameraHardware || self.isBlockedByRunningStandalone || self.isMigratingLegacy {
                 self.monitor.stop()
             } else if self.isInhibitedByHyperMac || self.userManuallyPaused {
                 self.monitor.pause()
@@ -364,8 +366,13 @@ public final class PresenceLockManager: ObservableObject {
         migrationGeneration &+= 1
         let migGen = migrationGeneration
         needsLaunchAtLoginConfirmation = false
-        isBlockedByRunningStandalone = true
+        isMigratingLegacy = true
+        isBlockedByRunningStandalone = runningStandalone
         reconcileMonitorState()
+
+        let runningExtraPaths = NSRunningApplication
+            .runningApplications(withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier)
+            .compactMap { $0.bundleURL?.path }
 
         migrationTask?.cancel()
         migrationTask = Task { @MainActor [weak self] in
@@ -376,42 +383,40 @@ public final class PresenceLockManager: ObservableObject {
             guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
             guard terminated && !self.hasRunningStandaloneProvider() else {
                 // Fail closed: standalone is still running; do NOT migrate, start monitor, or trash bundle.
+                self.isMigratingLegacy = false
                 self.isBlockedByRunningStandalone = true
                 self.reconcileMonitorState()
                 return
             }
+            self.isBlockedByRunningStandalone = false
 
-            // 2. Await authoritative HyperMac login status and query System Events off the main thread.
+            // 2. Await authoritative HyperMac login status and query System Events for EVERY verified
+            //    candidate path off the main thread.
             let hyperMacLoginEnabled = await LaunchAtLoginManager.shared.refreshSystemStatus()
             guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
-            let legacyPathCandidate: String = {
-                let legacy = UserDefaults(suiteName: PresenceLockMigration.legacyBundleIdentifier)
-                let saved = legacy?.string(forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath") ?? ""
-                if !saved.isEmpty && PresenceLockMigration.isVerifiedStandalonePresenceLockBundle(at: saved) {
-                    return saved
-                }
-                if PresenceLockMigration.isVerifiedStandalonePresenceLockBundle(at: PresenceLockMigration.legacyDefaultBundlePath) {
-                    return PresenceLockMigration.legacyDefaultBundlePath
-                }
-                return ""
-            }()
 
-            let precheckedLiveStatus: Bool?
-            if !legacyPathCandidate.isEmpty && !self.defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) {
-                precheckedLiveStatus = await withCheckedContinuation { cont in
+            let candidates = PresenceLockMigration.verifiedLegacyBundlePaths(extraPaths: runningExtraPaths)
+            let precheckedStatuses: [String: Bool?]
+            if !candidates.isEmpty && !self.defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) {
+                precheckedStatuses = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .utility).async {
-                        cont.resume(returning: LaunchAtLoginManager.isLegacyLoginItemActive(bundlePath: legacyPathCandidate))
+                        var map: [String: Bool?] = [:]
+                        for path in candidates {
+                            map[path] = LaunchAtLoginManager.isLegacyLoginItemActive(bundlePath: path)
+                        }
+                        cont.resume(returning: map)
                     }
                 }
             } else {
-                precheckedLiveStatus = false
+                precheckedStatuses = [:]
             }
-            guard !Task.isCancelled, self.isStarted else { return }
+            guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
 
             let migration = PresenceLockMigration.migrateIfNeeded(
                 to: self.defaults,
                 isHyperMacLaunchAtLoginEnabled: hyperMacLoginEnabled,
-                isLegacyLoginItemActive: { _ in precheckedLiveStatus }
+                extraBundlePaths: runningExtraPaths,
+                isLegacyLoginItemActive: { precheckedStatuses[$0] ?? false }
             )
 
             // 3. Reload newly migrated interval/schedule into the live monitor BEFORE unblocking it.
@@ -425,83 +430,110 @@ public final class PresenceLockManager: ObservableObject {
             }
 
             // 4. Standalone is confirmed gone & settings loaded: unblock and start monitoring!
+            self.isMigratingLegacy = false
             self.isBlockedByRunningStandalone = false
             self.reconcileMonitorState()
 
-            // 5. Ordered, fail-closed Launch at Login migration & verified bundle retirement.
-            let legacyPath = migration.legacyBundlePath
+            // 5. Ordered, fail-closed Launch at Login migration & verified bundle retirement across ALL copies.
+            let allPaths = migration.allLegacyBundlePaths
+            let loginPaths = migration.confirmedLoginItemPaths
             if migration.needsLaunchAtLoginConfirmation {
-                self.pendingConfirmationLegacyBundlePath = legacyPath
+                self.pendingConfirmationLegacyBundlePaths = allPaths
                 self.needsLaunchAtLoginConfirmation = true
             } else if migration.shouldEnableLaunchAtLogin {
                 LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
-                    guard let self, succeeded, self.migrationGeneration == migGen,
-                          !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
-                    let mustRemoveSystemEvents = migration.hasConfirmedSystemEventsLoginItem
-                    DispatchQueue.global(qos: .utility).async { [weak self] in
-                        if mustRemoveSystemEvents {
-                            let loginRemoved = LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: legacyPath)
-                            guard loginRemoved else { return }
-                        }
-                        let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
-                        if bundleRetired {
-                            Task { @MainActor [weak self] in
-                                guard let self, self.migrationGeneration == migGen else { return }
-                                PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
-                            }
-                        }
+                    guard let self, succeeded else { return }
+                    Task { @MainActor [weak self] in
+                        await self?.retireLegacyPathsSafely(
+                            loginItemPaths: loginPaths,
+                            bundlePaths: allPaths,
+                            expectedGeneration: migGen,
+                            markCompleteIfNoIndeterminate: !migration.loginStatusIndeterminate
+                        )
                     }
                 }
             } else if migration.shouldRetireLegacyArtifacts {
-                guard !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
-                    if bundleRetired {
-                        Task { @MainActor [weak self] in
-                            guard let self, self.migrationGeneration == migGen else { return }
-                            PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
-                        }
-                    }
-                }
+                await self.retireLegacyPathsSafely(
+                    loginItemPaths: [],
+                    bundlePaths: allPaths,
+                    expectedGeneration: migGen,
+                    markCompleteIfNoIndeterminate: !migration.loginStatusIndeterminate
+                )
             }
         }
+    }
+
+    /// Revalidates `migrationGeneration` and standalone liveness on MainActor immediately BEFORE
+    /// each destructive step (login-item removal, then each verified bundle Trash).
+    private func retireLegacyPathsSafely(
+        loginItemPaths: [String],
+        bundlePaths: [String],
+        expectedGeneration: UInt64,
+        markCompleteIfNoIndeterminate: Bool
+    ) async {
+        for path in loginItemPaths {
+            guard migrationGeneration == expectedGeneration,
+                  !isBlockedByRunningStandalone,
+                  !hasRunningStandaloneProvider() else { return }
+            let removed: Bool = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .utility).async {
+                    cont.resume(returning: LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: path))
+                }
+            }
+            guard removed else { return }
+        }
+        var allRetired = true
+        for path in bundlePaths {
+            guard migrationGeneration == expectedGeneration,
+                  !isBlockedByRunningStandalone,
+                  !hasRunningStandaloneProvider() else { return }
+            let retired: Bool = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .utility).async {
+                    cont.resume(returning: PresenceLockMigration.retireVerifiedLegacyBundle(at: path))
+                }
+            }
+            if !retired { allRetired = false }
+        }
+        guard allRetired,
+              markCompleteIfNoIndeterminate,
+              migrationGeneration == expectedGeneration,
+              !isBlockedByRunningStandalone,
+              !hasRunningStandaloneProvider() else { return }
+        PresenceLockMigration.markLoginMigrationCompleted(in: defaults)
     }
 
     /// User confirmed enabling HyperMac Launch at Login to replace an SMAppService-only standalone app.
     public func confirmEnableLaunchAtLoginAndRetireLegacy() {
-        guard !isBlockedByRunningStandalone, !hasRunningStandaloneProvider() else { return }
-        let legacyPath = pendingConfirmationLegacyBundlePath
+        guard !isBlockedByRunningStandalone, !isMigratingLegacy, !hasRunningStandaloneProvider() else { return }
+        let paths = pendingConfirmationLegacyBundlePaths
         let migGen = migrationGeneration
         LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
-            guard let self, succeeded, self.migrationGeneration == migGen,
-                  !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
+            guard let self, succeeded, self.migrationGeneration == migGen else { return }
             self.needsLaunchAtLoginConfirmation = false
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let retired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
-                if retired {
-                    Task { @MainActor [weak self] in
-                        guard let self, self.migrationGeneration == migGen else { return }
-                        PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
-                    }
-                }
+            Task { @MainActor [weak self] in
+                await self?.retireLegacyPathsSafely(
+                    loginItemPaths: [],
+                    bundlePaths: paths,
+                    expectedGeneration: migGen,
+                    markCompleteIfNoIndeterminate: true
+                )
             }
         }
     }
 
-    /// User chose not to enable HyperMac Launch at Login; retire verified old bundle and finish migration.
+    /// User chose not to enable HyperMac Launch at Login; retire verified old bundles and finish migration.
     public func dismissLaunchAtLoginConfirmationAndRetireLegacy() {
-        guard !isBlockedByRunningStandalone, !hasRunningStandaloneProvider() else { return }
-        let legacyPath = pendingConfirmationLegacyBundlePath
+        guard !isBlockedByRunningStandalone, !isMigratingLegacy, !hasRunningStandaloneProvider() else { return }
+        let paths = pendingConfirmationLegacyBundlePaths
         let migGen = migrationGeneration
         needsLaunchAtLoginConfirmation = false
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let retired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
-            if retired {
-                Task { @MainActor [weak self] in
-                    guard let self, self.migrationGeneration == migGen else { return }
-                    PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
-                }
-            }
+        Task { @MainActor [weak self] in
+            await self?.retireLegacyPathsSafely(
+                loginItemPaths: [],
+                bundlePaths: paths,
+                expectedGeneration: migGen,
+                markCompleteIfNoIndeterminate: true
+            )
         }
     }
 

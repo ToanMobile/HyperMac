@@ -97,13 +97,15 @@ public class LaunchAtLoginManager: ObservableObject {
     }
 
     public func refreshSystemStatus() async -> Bool {
-        let (gen, appPath, fn) = (operationGeneration, appPathProvider(), checkStatusFn)
-        let active: Bool = await withCheckedContinuation { cont in queue.async { cont.resume(returning: fn(appPath)) } }
-        if operationGeneration == gen {
-            self.isEnabled = active
-            self.defaults.set(active, forKey: "launch_at_login_enabled")
+        while true {
+            let (gen, appPath, fn) = (operationGeneration, appPathProvider(), checkStatusFn)
+            let active: Bool = await withCheckedContinuation { cont in queue.async { cont.resume(returning: fn(appPath)) } }
+            if operationGeneration == gen {
+                self.isEnabled = active
+                self.defaults.set(active, forKey: "launch_at_login_enabled")
+                return active
+            }
         }
-        return self.isEnabled
     }
 
     /// Queries whether a legacy standalone login item at an exact verified bundle path is registered

@@ -111,6 +111,28 @@ struct PresenceLockIntegrationTests {
         #expect(resAlreadyOn.needsLaunchAtLoginConfirmation == false)
         #expect(resAlreadyOn.shouldRetireLegacyArtifacts == true)
 
+        // Two verified copies (saved ~/Applications + /Applications): per-path lookup finds active second copy
+        // AND collects BOTH verified bundle paths for retirement (#173, #178, #181)
+        let legacySuite2Copy = "com.opensource.hypermac.tests.legacy2copy.\(UUID().uuidString)"
+        let targetSuite2Copy = "com.opensource.hypermac.tests.target2copy.\(UUID().uuidString)"
+        let legacy2C = UserDefaults(suiteName: legacySuite2Copy)!
+        let target2C = UserDefaults(suiteName: targetSuite2Copy)!
+        defer {
+            legacy2C.removePersistentDomain(forName: legacySuite2Copy)
+            target2C.removePersistentDomain(forName: targetSuite2Copy)
+        }
+        legacy2C.set("/Users/test/Applications/PresenceLock.app", forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath")
+        let res2C = PresenceLockMigration.migrateIfNeeded(
+            from: legacy2C,
+            to: target2C,
+            isHyperMacLaunchAtLoginEnabled: true,
+            isLegacyLoginItemActive: { $0 == "/Applications/PresenceLock.app" },
+            verifyBundle: { $0 == "/Users/test/Applications/PresenceLock.app" || $0 == "/Applications/PresenceLock.app" }
+        )
+        #expect(res2C.shouldEnableLaunchAtLogin == true)
+        #expect(res2C.confirmedLoginItemPaths == ["/Applications/PresenceLock.app"])
+        #expect(res2C.allLegacyBundlePaths.count == 2)
+
         // Stale saved path pointing to an unverified bundle MUST NEVER query or unregister System Events (#122)
         let legacySuiteUnverified = "com.opensource.hypermac.tests.legacyU.\(UUID().uuidString)"
         let targetSuiteUnverified = "com.opensource.hypermac.tests.targetU.\(UUID().uuidString)"

@@ -64,7 +64,7 @@ public struct PresenceLockCardView: View {
 
             // One-time confirmation banner when an SMAppService-only standalone PresenceLock.app exists
             // and HyperMac's Launch at Login is off (avoids silently guessing or silently losing startup).
-            if manager.needsLaunchAtLoginConfirmation && !manager.isBlockedByRunningStandalone {
+            if manager.needsLaunchAtLoginConfirmation && !manager.isBlockedByRunningStandalone && !manager.isMigratingLegacy {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "arrow.triangle.2.circlepath")
@@ -93,7 +93,7 @@ public struct PresenceLockCardView: View {
             }
 
             // Camera Permission warning banner when enabled, camera hardware exists, and missing
-            if manager.isFeatureEnabled && manager.hasCameraHardware && !manager.isBlockedByRunningStandalone && manager.snapshot.state == .permissionRequired {
+            if manager.isFeatureEnabled && manager.hasCameraHardware && !manager.isBlockedByRunningStandalone && !manager.isMigratingLegacy && manager.snapshot.state == .permissionRequired {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "camera.fill")
                         .font(.system(size: FS.caption, weight: .semibold))
@@ -129,7 +129,7 @@ public struct PresenceLockCardView: View {
                             .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isMigratingLegacy || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
 
                         Button {
                             manager.checkNow()
@@ -138,7 +138,7 @@ public struct PresenceLockCardView: View {
                                 .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isMigratingLegacy || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
 
                         Spacer()
 
@@ -362,6 +362,9 @@ public struct PresenceLockCardView: View {
         }
         if manager.isBlockedByRunningStandalone {
             return tr("Bản PresenceLock cũ vẫn đang chạy — hãy thoát bản cũ", "Standalone PresenceLock is still running — quit it first")
+        }
+        if manager.isMigratingLegacy {
+            return tr("Đang đồng bộ cài đặt từ PresenceLock…", "Migrating PresenceLock settings…")
         }
         if let reason = manager.inhibitReason {
             return reason

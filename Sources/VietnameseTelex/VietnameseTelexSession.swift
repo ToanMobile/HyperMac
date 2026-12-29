@@ -251,6 +251,7 @@ public struct VietnameseTelexSession: Sendable {
     public private(set) var config: VietnameseTelexConfig
     private var trailingInsertedBoundaryCount: Int = 0
     private var lastReopenableBoundaryWasInserted: Bool = false
+    private var lastInsertedBoundary: String = ""
     private var pendingRestoreUndo: (restored: String, vietnamese: String, boundary: String)? = nil
 
     // macOS virtual keycodes
@@ -298,6 +299,7 @@ public struct VietnameseTelexSession: Sendable {
         engine.resetContext()
         trailingInsertedBoundaryCount = 0
         lastReopenableBoundaryWasInserted = false
+        lastInsertedBoundary = ""
         pendingRestoreUndo = nil
     }
 
@@ -305,6 +307,7 @@ public struct VietnameseTelexSession: Sendable {
         engine.forgetLastCommit()
         trailingInsertedBoundaryCount = 0
         lastReopenableBoundaryWasInserted = false
+        lastInsertedBoundary = ""
         pendingRestoreUndo = nil
     }
 
@@ -314,6 +317,18 @@ public struct VietnameseTelexSession: Sendable {
 
     public var hasPendingReopenOrUndo: Bool {
         (lastReopenableBoundaryWasInserted && trailingInsertedBoundaryCount > 0) || pendingRestoreUndo != nil
+    }
+
+    /// Expected text suffix immediately before the caret on an immediate Backspace restore-undo or
+    /// 1-step boundary reopen; used by the tap bridge to verify the field did not reject the boundary.
+    public var pendingBackspaceExpectedSuffix: String? {
+        if let undo = pendingRestoreUndo, trailingInsertedBoundaryCount == 1 {
+            return undo.restored + undo.boundary
+        }
+        if lastReopenableBoundaryWasInserted && trailingInsertedBoundaryCount == 1 && !lastInsertedBoundary.isEmpty {
+            return lastInsertedBoundary
+        }
+        return nil
     }
 
     private mutating func applyConfigToEngine() {
@@ -396,9 +411,9 @@ public struct VietnameseTelexSession: Sendable {
         // Backspace (keyCode 51)
         if keyCode == Self.keyCodeBackspace {
             if focusedElementChanged {
-                // Focus moved to another field (e.g. a structured field consumed '.' or Space to advance focus):
-                // never undo or reopen the prior field's word!
-                forgetReopenSnapshot()
+                // Focus moved to another field (or AX suffix check showed boundary was rejected):
+                // wipe full session including cross-word English context so nothing leaks into field 2!
+                resetContext()
                 return .passThrough
             }
             if let undo = pendingRestoreUndo, trailingInsertedBoundaryCount == 1 {
@@ -453,6 +468,7 @@ public struct VietnameseTelexSession: Sendable {
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                lastInsertedBoundary = " "
                 if let undo = engine.takeRestoreUndo() {
                     pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: " ")
                 } else {
@@ -461,8 +477,10 @@ public struct VietnameseTelexSession: Sendable {
             } else if lastReopenableBoundaryWasInserted {
                 trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             } else {
+                lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             }
             return mapBoundaryAction(action)
@@ -500,6 +518,7 @@ public struct VietnameseTelexSession: Sendable {
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                lastInsertedBoundary = String(ch)
                 if let undo = engine.takeRestoreUndo() {
                     pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: String(ch))
                 } else {
@@ -508,8 +527,10 @@ public struct VietnameseTelexSession: Sendable {
             } else if lastReopenableBoundaryWasInserted {
                 trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             } else {
+                lastInsertedBoundary = ""
                 pendingRestoreUndo = nil
             }
             return mapBoundaryAction(action)

@@ -18,8 +18,12 @@ public struct PresenceLockMigrationResult: Equatable, Sendable {
     /// while System Events reported `false` and HyperMac's Launch at Login is off — ask the user
     /// via a one-time card banner instead of silently guessing or silently discarding auto-start.
     public let needsLaunchAtLoginConfirmation: Bool
-    /// Verified path of the standalone `com.local.PresenceLock` bundle (empty if none verified).
+    /// Primary verified standalone bundle path (empty if none verified).
     public let legacyBundlePath: String
+    /// All distinct verified `com.local.PresenceLock` bundle paths discovered on disk.
+    public let allLegacyBundlePaths: [String]
+    /// All verified standalone bundle paths whose System Events login item was confirmed active.
+    public let confirmedLoginItemPaths: [String]
     /// True when System Events could not be queried (`nil`) while a verified standalone bundle exists.
     public let loginStatusIndeterminate: Bool
 
@@ -30,6 +34,8 @@ public struct PresenceLockMigrationResult: Equatable, Sendable {
         shouldRetireLegacyArtifacts: Bool = false,
         needsLaunchAtLoginConfirmation: Bool = false,
         legacyBundlePath: String = "",
+        allLegacyBundlePaths: [String]? = nil,
+        confirmedLoginItemPaths: [String]? = nil,
         loginStatusIndeterminate: Bool = false
     ) {
         self.didMigrateSettings = didMigrateSettings
@@ -38,6 +44,8 @@ public struct PresenceLockMigrationResult: Equatable, Sendable {
         self.shouldRetireLegacyArtifacts = shouldRetireLegacyArtifacts
         self.needsLaunchAtLoginConfirmation = needsLaunchAtLoginConfirmation
         self.legacyBundlePath = legacyBundlePath
+        self.allLegacyBundlePaths = allLegacyBundlePaths ?? (legacyBundlePath.isEmpty ? [] : [legacyBundlePath])
+        self.confirmedLoginItemPaths = confirmedLoginItemPaths ?? ((hasConfirmedSystemEventsLoginItem && !legacyBundlePath.isEmpty) ? [legacyBundlePath] : [])
         self.loginStatusIndeterminate = loginStatusIndeterminate
     }
 }
@@ -96,11 +104,29 @@ public enum PresenceLockMigration {
     ///   so the UI asks the user before trashing (avoiding both false auto-enable and silent startup loss).
     /// - If `liveStatus == nil` (Automation denied) while a verified bundle exists: leaves migration
     ///   pending without trashing; if no verified bundle exists, marks login migration done.
+    /// Returns all distinct verified `com.local.PresenceLock` bundle paths (saved path, default
+    /// `/Applications/PresenceLock.app`, and any extra running bundle URLs).
+    public static func verifiedLegacyBundlePaths(
+        from legacyDefaults: UserDefaults? = UserDefaults(suiteName: legacyBundleIdentifier),
+        extraPaths: [String] = [],
+        verifyBundle: (String) -> Bool = isVerifiedStandalonePresenceLockBundle
+    ) -> [String] {
+        let saved = legacyDefaults?.string(forKey: legacyAutoRegisteredPathKey) ?? ""
+        var raw = [saved, legacyDefaultBundlePath] + extraPaths
+        raw = raw.filter { !$0.isEmpty }
+        var result: [String] = []
+        for path in raw where !result.contains(path) && verifyBundle(path) {
+            result.append(path)
+        }
+        return result
+    }
+
     @discardableResult
     public static func migrateIfNeeded(
         from legacyDefaults: UserDefaults? = UserDefaults(suiteName: legacyBundleIdentifier),
         to targetDefaults: UserDefaults = .standard,
         isHyperMacLaunchAtLoginEnabled: Bool = false,
+        extraBundlePaths: [String] = [],
         isLegacyLoginItemActive: ((String) -> Bool?)? = nil,
         verifyBundle: (String) -> Bool = isVerifiedStandalonePresenceLockBundle
     ) -> PresenceLockMigrationResult {
@@ -127,9 +153,11 @@ public enum PresenceLockMigration {
 
         let legacyRegisteredPath = legacyDefaults?.string(forKey: legacyAutoRegisteredPathKey) ?? ""
         let savedPathVerified = !legacyRegisteredPath.isEmpty && verifyBundle(legacyRegisteredPath)
-        let defaultPathVerified = verifyBundle(legacyDefaultBundlePath)
-        let verifiedCandidates = ([savedPathVerified ? legacyRegisteredPath : nil, defaultPathVerified ? legacyDefaultBundlePath : nil].compactMap { $0 })
-            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let verifiedCandidates = verifiedLegacyBundlePaths(
+            from: legacyDefaults,
+            extraPaths: extraBundlePaths,
+            verifyBundle: verifyBundle
+        )
         let verifiedBundlePath = verifiedCandidates.first ?? ""
         let hasVerifiedBundle = !verifiedBundlePath.isEmpty
 
@@ -141,6 +169,8 @@ public enum PresenceLockMigration {
                 shouldRetireLegacyArtifacts: false,
                 needsLaunchAtLoginConfirmation: false,
                 legacyBundlePath: verifiedBundlePath,
+                allLegacyBundlePaths: verifiedCandidates,
+                confirmedLoginItemPaths: [],
                 loginStatusIndeterminate: false
             )
         }
@@ -156,34 +186,39 @@ public enum PresenceLockMigration {
                 shouldRetireLegacyArtifacts: false,
                 needsLaunchAtLoginConfirmation: false,
                 legacyBundlePath: "",
+                allLegacyBundlePaths: [],
+                confirmedLoginItemPaths: [],
                 loginStatusIndeterminate: false
             )
         }
 
         let legacyUserDisabled = legacyDefaults?.bool(forKey: legacyUserDisabledLoginKey) ?? false
-        var liveStatus: Bool? = false
-        var matchedPath = verifiedBundlePath
+        var activeLoginPaths: [String] = []
+        var anyIndeterminate = false
         for candidate in verifiedCandidates {
             let status = isLegacyLoginItemActive?(candidate)
-            if status == true { liveStatus = true; matchedPath = candidate; break }
-            if status == nil { liveStatus = nil }
+            if status == true {
+                activeLoginPaths.append(candidate)
+            } else if status == nil {
+                anyIndeterminate = true
+            }
         }
 
-        if liveStatus == true {
+        if !activeLoginPaths.isEmpty {
             return PresenceLockMigrationResult(
                 didMigrateSettings: migratedAny,
                 shouldEnableLaunchAtLogin: true,
                 hasConfirmedSystemEventsLoginItem: true,
                 shouldRetireLegacyArtifacts: true,
                 needsLaunchAtLoginConfirmation: false,
-                legacyBundlePath: matchedPath,
-                loginStatusIndeterminate: false
+                legacyBundlePath: activeLoginPaths[0],
+                allLegacyBundlePaths: verifiedCandidates,
+                confirmedLoginItemPaths: activeLoginPaths,
+                loginStatusIndeterminate: anyIndeterminate
             )
         }
 
-        if liveStatus == false {
-            // Exact verified saved path had SMAppService auto-registration and user never disabled it,
-            // while HyperMac Launch at Login is off: ask the user instead of guessing or silently losing startup.
+        if !anyIndeterminate {
             let hasExactSMAppServiceHint = savedPathVerified && !legacyUserDisabled
             if hasExactSMAppServiceHint && !isHyperMacLaunchAtLoginEnabled {
                 return PresenceLockMigrationResult(
@@ -193,6 +228,8 @@ public enum PresenceLockMigration {
                     shouldRetireLegacyArtifacts: false,
                     needsLaunchAtLoginConfirmation: true,
                     legacyBundlePath: verifiedBundlePath,
+                    allLegacyBundlePaths: verifiedCandidates,
+                    confirmedLoginItemPaths: [],
                     loginStatusIndeterminate: false
                 )
             }
@@ -203,12 +240,12 @@ public enum PresenceLockMigration {
                 shouldRetireLegacyArtifacts: true,
                 needsLaunchAtLoginConfirmation: false,
                 legacyBundlePath: verifiedBundlePath,
+                allLegacyBundlePaths: verifiedCandidates,
+                confirmedLoginItemPaths: [],
                 loginStatusIndeterminate: false
             )
         }
 
-        // liveStatus == nil (System Events Automation denied) while verified bundle exists:
-        // leave loginMigratedFlagKey UNSET so we never silently trash or discard manual login items.
         return PresenceLockMigrationResult(
             didMigrateSettings: migratedAny,
             shouldEnableLaunchAtLogin: false,
@@ -216,6 +253,8 @@ public enum PresenceLockMigration {
             shouldRetireLegacyArtifacts: false,
             needsLaunchAtLoginConfirmation: false,
             legacyBundlePath: verifiedBundlePath,
+            allLegacyBundlePaths: verifiedCandidates,
+            confirmedLoginItemPaths: [],
             loginStatusIndeterminate: true
         )
     }

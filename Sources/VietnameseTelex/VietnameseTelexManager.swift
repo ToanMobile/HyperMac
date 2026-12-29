@@ -110,6 +110,9 @@ public struct FocusedTargetSnapshot: @unchecked Sendable {
     public let isHyperMacKeyWindow: Bool
     public let webAreaURL: URL?
     public let webAreaTraversalComplete: Bool
+    /// True when an enclosing `AXWebArea` was found (or a browser's AX tree could not be traversed
+    /// cleanly) and its URL could not be read — bridge fails safe to passthrough to protect Remote Desktop.
+    public let webAreaURLIndeterminate: Bool
 
     public init(
         identity: FocusedElementIdentity?,
@@ -117,7 +120,8 @@ public struct FocusedTargetSnapshot: @unchecked Sendable {
         spotlightPID: pid_t? = nil,
         isHyperMacKeyWindow: Bool = false,
         webAreaURL: URL? = nil,
-        webAreaTraversalComplete: Bool = true
+        webAreaTraversalComplete: Bool = true,
+        webAreaURLIndeterminate: Bool = false
     ) {
         self.identity = identity
         self.bundleID = bundleID
@@ -125,6 +129,7 @@ public struct FocusedTargetSnapshot: @unchecked Sendable {
         self.isHyperMacKeyWindow = isHyperMacKeyWindow
         self.webAreaURL = webAreaURL
         self.webAreaTraversalComplete = webAreaTraversalComplete
+        self.webAreaURLIndeterminate = webAreaURLIndeterminate
     }
 }
 
@@ -137,7 +142,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     public static let syntheticEventMarker: Int64 = 0x504C564E // "PLVN"
 
     private static let targetCacheTTL: TimeInterval = 0.75
-    private static let maxWebAreaParentHops: Int = 32
+    private static let maxWebAreaParentHops: Int = 64
 
     private let lock = NSLock()
     private var session = VietnameseTelexSession()
@@ -149,10 +154,12 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     private var activeFocusIdentity: FocusedElementIdentity? = nil
     private var cachedTarget: (snapshot: FocusedTargetSnapshot, timestamp: TimeInterval)? = nil
     private var lastReportedActivity: Bool = false
+    private var _lastActivityTimestamp: TimeInterval = 0
     private var onToggleVietnamese: (@Sendable () -> Void)?
     private var onSecureInputCleared: (@Sendable () -> Void)?
     private var onActivityStateChanged: (@Sendable () -> Void)?
     internal var focusedTargetResolverOverride: (() -> FocusedTargetSnapshot)? = nil
+    internal var textBeforeCaretProviderOverride: ((FocusedElementIdentity?) -> String?)? = nil
 
     /// Single reused privateState source for the entire lifetime (avoids macOS memory leak).
     private let eventSource: CGEventSource? = CGEventSource(stateID: .privateState)
@@ -169,6 +176,13 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return !session.isEmpty || session.hasPendingReopenOrUndo || modifierDetector.armed
+    }
+
+    /// Reference timestamp of the most recent key or modifier activity in the bridge.
+    public var lastActivityTimestamp: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastActivityTimestamp
     }
 
     /// Derives a collision-free identity for HyperMac's own key window, distinguishing sibling
@@ -384,6 +398,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 cachedTarget = nil
             }
         }
+        if modifierDetector.armed {
+            _lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
+        }
         activityHandler = checkActivityTransitionLocked()
         lock.unlock()
 
@@ -403,7 +420,8 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         bundleID: String? = nil,
         focusedURL: URL? = nil,
         focusedElementToken: UInt? = nil,
-        focusIdentity: FocusedElementIdentity? = nil
+        focusIdentity: FocusedElementIdentity? = nil,
+        webAreaURLIndeterminate: Bool = false
     ) -> VietnameseSessionAction {
         let resolvedIdentity: FocusedElementIdentity? = focusIdentity ?? focusedElementToken.map { .testToken($0) }
         var secureClearedHandler: (@Sendable () -> Void)? = nil
@@ -420,7 +438,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         }
 
         let activeBundleID = bundleID ?? frontmostBundleID
-        if VietnameseTelexRules.isRemoteDesktopClient(activeBundleID, focusedURL: focusedURL) {
+        if webAreaURLIndeterminate || VietnameseTelexRules.isRemoteDesktopClient(activeBundleID, focusedURL: focusedURL) {
             session.resetContext()
             activeFocusIdentity = nil
             activityHandler = checkActivityTransitionLocked()
@@ -452,12 +470,12 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         }
 
         // Strict focus-continuity invariant:
-        // - During active composition (`!session.isEmpty`): reset whenever the focused element changed
-        //   (`activeFocusIdentity != resolvedIdentity`). `nil == nil` stays intact so Electron/terminal
-        //   apps without AX focus keep composing Vietnamese normally.
-        // - For post-boundary Backspace reopen/restore-undo: require BOTH identities to be non-nil
-        //   and equal (`activeFocusIdentity != nil && activeFocusIdentity == resolvedIdentity`).
+        // - During active composition (`!session.isEmpty`): reset when both identities are non-nil and differ.
+        // - For post-boundary Backspace reopen/restore-undo: require BOTH identities to be non-nil and equal,
+        //   AND when the field's text before the caret is AX-readable, verify the expected boundary suffix
+        //   actually landed in the field (guards maxlength-rejected boundaries without reading every keystroke).
         var elementChangedForBoundary = false
+        var expectedSuffixToVerify: String? = nil
         if !session.isEmpty {
             if let prev = activeFocusIdentity, let curr = resolvedIdentity, prev != curr {
                 session.resetContext()
@@ -466,10 +484,25 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         } else if keyCode == 51 && session.hasPendingReopenOrUndo {
             if activeFocusIdentity == nil || resolvedIdentity == nil || activeFocusIdentity != resolvedIdentity {
                 elementChangedForBoundary = true
+            } else {
+                expectedSuffixToVerify = session.pendingBackspaceExpectedSuffix
             }
         } else if let prev = activeFocusIdentity, let curr = resolvedIdentity, prev != curr {
             session.resetContext()
             activeFocusIdentity = nil
+        }
+
+        if !elementChangedForBoundary, let expectedSuffix = expectedSuffixToVerify {
+            // Perform the rare AX value check outside the lock only on this Backspace undo/reopen path.
+            let provider = textBeforeCaretProviderOverride
+            lock.unlock()
+            let beforeCaret: String? = provider != nil
+                ? provider?(resolvedIdentity)
+                : readTextBeforeCaret(identity: resolvedIdentity)
+            lock.lock()
+            if let beforeCaret, !beforeCaret.hasSuffix(expectedSuffix) {
+                elementChangedForBoundary = true
+            }
         }
 
         let action = session.handleKeyDown(
@@ -486,11 +519,35 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             activeFocusIdentity = nil
         }
 
+        if !session.isEmpty || session.hasPendingReopenOrUndo || modifierDetector.armed {
+            _lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
+        }
         activityHandler = checkActivityTransitionLocked()
         lock.unlock()
         secureClearedHandler?()
         activityHandler?()
         return action
+    }
+
+    private func readTextBeforeCaret(identity: FocusedElementIdentity?) -> String? {
+        guard case .ax(let focused) = identity else { return nil }
+        AXUIElementSetMessagingTimeout(focused, 0.03)
+        var valRef: CFTypeRef?
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &valRef) == .success,
+              let val = valRef as? NSString,
+              AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeObj = rangeRef,
+              CFGetTypeID(rangeObj) == AXValueGetTypeID() else {
+            return nil
+        }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(rangeObj as! AXValue, .cfRange, &range),
+              range.location >= 0,
+              range.location <= val.length else {
+            return nil
+        }
+        return val.substring(to: range.location)
     }
 
     /// Entry point invoked from `KeyInterceptor`'s `eventTapCallback`.
@@ -569,7 +626,8 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             isAutoRepeat: isAutoRepeat,
             bundleID: target.bundleID,
             focusedURL: target.webAreaURL,
-            focusIdentity: target.identity
+            focusIdentity: target.identity,
+            webAreaURLIndeterminate: target.webAreaURLIndeterminate
         )
 
         switch action {
@@ -652,7 +710,8 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                     spotlightPID: spotPID,
                     isHyperMacKeyWindow: isHyperMac,
                     webAreaURL: webResult.url,
-                    webAreaTraversalComplete: webResult.traversalComplete
+                    webAreaTraversalComplete: webResult.traversalComplete,
+                    webAreaURLIndeterminate: !webResult.traversalComplete && VietnameseTelexRules.autocompleteFix(for: bid) != .none
                 )
                 if webResult.traversalComplete {
                     lock.lock()
@@ -895,7 +954,6 @@ public final class VietnameseTelexManager: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var secureInputTimer: Timer?
-    private var lastActivityTimestamp: TimeInterval = 0
     private var isPopoverOpen = false
     private var isStarted = false
 
@@ -1012,14 +1070,15 @@ public final class VietnameseTelexManager: ObservableObject {
 
     private func updateSecureInputPollingTimer() {
         // shortcut: macOS offers no push notification for Secure Input entry/exit; we pair AX
-        // focused-element continuity checks with 0.5s polling only while the popover is open,
-        // Secure Input is active, or a composition / armed ⌃⇧ tap is live (0 wakeups when idle).
+        // focused-element continuity checks with 0.5s polling while the popover is open,
+        // Secure Input is active, or typing/modifier activity happened within the last 5s.
+        let now = Date().timeIntervalSinceReferenceDate
         let shouldPoll: Bool
         if isPopoverOpen {
             shouldPoll = true
         } else if case .secureInputBlocked = status {
             shouldPoll = true
-        } else if config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap && (Date().timeIntervalSinceReferenceDate - lastActivityTimestamp <= 5.0) {
+        } else if config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap && (now - bridge.lastActivityTimestamp <= 5.0) {
             shouldPoll = true
         } else {
             shouldPoll = false
@@ -1033,8 +1092,12 @@ public final class VietnameseTelexManager: ObservableObject {
                     if self.isPopoverOpen { self.refreshStatus(); return }
                     let blocked = { if case .secureInputBlocked = self.status { return true }; return false }()
                     if (self.secureInputPIDProvider() != nil) != blocked { self.refreshStatus(); return }
-                    if !blocked && (Date().timeIntervalSinceReferenceDate - self.lastActivityTimestamp > 5.0) {
-                        self.secureInputTimer?.invalidate(); self.secureInputTimer = nil
+                    if !blocked && (Date().timeIntervalSinceReferenceDate - self.bridge.lastActivityTimestamp > 5.0) {
+                        // Drop stale idle composition/reopen so Secure Input polling stops (0 wakeups when idle)
+                        // AND immediately restarts on the next keystroke via onActivityStateChanged.
+                        self.bridge.clearContext()
+                        self.secureInputTimer?.invalidate()
+                        self.secureInputTimer = nil
                     }
                 }
             }
@@ -1180,7 +1243,6 @@ public final class VietnameseTelexManager: ObservableObject {
             onActivityStateChanged: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
                         self?.updateSecureInputPollingTimer()
                     }
                 }

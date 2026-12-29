@@ -312,6 +312,31 @@ struct VietnameseTelexTests {
             apply(action: act, keyCode: 0, chars: String(ch), to: &out)
         }
         #expect(out == "tiếng")
+
+        // 5. Focus change with Backspace as first key resets English context too (#175, #180, #185)
+        bridge.clearContext()
+        for ch in "the " {
+            let kc: Int64 = (ch == " ") ? 49 : 0
+            _ = bridge.processKeyEvent(keyCode: kc, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        }
+        _ = bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 202)
+        var field2Out = ""
+        for ch in "as " {
+            let kc: Int64 = (ch == " ") ? 49 : 0
+            let act = bridge.processKeyEvent(keyCode: kc, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: 202)
+            apply(action: act, keyCode: kc, chars: String(ch), to: &field2Out)
+        }
+        #expect(field2Out == "á ")
+
+        // 6. Rejected boundary in AX-readable maxlength field discards restore-undo (#187)
+        bridge.clearContext()
+        bridge.textBeforeCaretProviderOverride = { _ in "the test" } // trailing space was rejected by maxlength
+        for ch in "the test " {
+            let kc: Int64 = (ch == " ") ? 49 : 0
+            _ = bridge.processKeyEvent(keyCode: kc, characters: String(ch), flags: [], isAutoRepeat: false, focusedElementToken: 303)
+        }
+        #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 303) == .passThrough)
+        bridge.textBeforeCaretProviderOverride = nil
     }
 
     @Test func autocompleteFixAndUtf16Chunking() {
