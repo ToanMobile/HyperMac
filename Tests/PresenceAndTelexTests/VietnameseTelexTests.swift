@@ -239,6 +239,40 @@ struct VietnameseTelexTests {
         #expect(!step(ctrl | shift | opt))
         #expect(!step(ctrl | shift))
         #expect(!step(0))
+
+        // Intervening Fn key (Ctrl+Shift+Fn -> release Fn -> release Shift) MUST NOT fire (#102)
+        let fn = CGEventFlags.maskSecondaryFn.rawValue
+        #expect((VietnameseTelexRules.relevantModifierMask & fn) != 0)
+        #expect(!step(ctrl | shift))
+        #expect(!step(ctrl | shift | fn))
+        #expect(!step(ctrl | shift))
+        #expect(!step(ctrl))
+        #expect(!step(0))
+    }
+
+    @Test func backspaceUndoesEnglishRestorationAndRespectsFocusChange() {
+        // #101: Typing `the test ` restores `test`, and immediate Backspace recovers `tét `
+        let restored = simulateTyping("the test ")
+        #expect(restored.text == "the test ")
+        var session = restored.session
+        let undoAction = session.handleKeyDown(keyCode: 51, characters: "", flags: [], isAutoRepeat: false)
+        #expect(undoAction == .replace(backspaces: 5, insert: "tét ", repostOriginalKey: false))
+
+        // #100: Printable boundary ('.' or Space) that moves focus to another field MUST NOT reopen prior word
+        let bridge = VietnameseTelexTapBridge()
+        bridge.configure(
+            config: .default,
+            hasInputSourceConflict: false,
+            hasExternalAppConflict: false,
+            frontmostBundleID: "com.apple.TextEdit"
+        )
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        _ = bridge.processKeyEvent(keyCode: 47, characters: ".", flags: [], isAutoRepeat: false, focusedElementToken: 101)
+        // Field 2 (token 202) now has focus: Backspace + 's' MUST pass through without replacing with 'á'
+        #expect(bridge.processKeyEvent(keyCode: 51, characters: "", flags: [], isAutoRepeat: false, focusedElementToken: 202) == .passThrough)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false, focusedElementToken: 202) == .passThrough)
     }
 
     @Test func autocompleteFixAndUtf16Chunking() {
@@ -351,8 +385,39 @@ struct VietnameseTelexTests {
             }
         }
 
-        // Ordinary Chrome tab is NOT remote desktop
+        // Ordinary Chrome tab is NOT remote desktop, but Chrome Remote Desktop URL tab IS (#82, #97)
         #expect(!VietnameseTelexRules.isRemoteDesktopClient("com.google.Chrome"))
+        let crdURL = URL(string: "https://remotedesktop.google.com/access/session/abc")!
+        let crdCorpURL = URL(string: "https://remotedesktop.corp.google.com/session")!
+        let crdExtURL = URL(string: "chrome-extension://inomeogfingihgjfjlpeplalcfajhgai/index.html")!
+        let normalURL = URL(string: "https://docs.google.com/document/d/123")!
+        #expect(VietnameseTelexRules.isRemoteDesktopClient("com.google.Chrome", focusedURL: crdURL))
+        #expect(VietnameseTelexRules.isRemoteDesktopClient("com.microsoft.edgemac", focusedURL: crdCorpURL))
+        #expect(VietnameseTelexRules.isRemoteDesktopClient("com.google.Chrome", focusedURL: crdExtURL))
+        #expect(!VietnameseTelexRules.isRemoteDesktopClient("com.google.Chrome", focusedURL: normalURL))
+
+        bridge.updateFrontmostBundleID("com.google.Chrome")
+        for ch in ["t", "h", "u", "w"] {
+            let action = bridge.processKeyEvent(keyCode: 0, characters: ch, flags: [], isAutoRepeat: false, focusedURL: crdURL)
+            #expect(action == .passThrough, "Expected passthrough in Chrome Remote Desktop tab for '\(ch)'")
+        }
+
+        // Non-activating panel (Spotlight / HyperMac Drawer) keeps Vietnamese typing even when RDP is frontmost (#87, #98)
+        bridge.updateFrontmostBundleID("com.microsoft.rdc.macos")
+        _ = bridge.processKeyEvent(keyCode: 17, characters: "t", flags: [], isAutoRepeat: false, bundleID: "com.apple.Spotlight")
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false, bundleID: "com.apple.Spotlight")
+        _ = bridge.processKeyEvent(keyCode: 32, characters: "u", flags: [], isAutoRepeat: false, bundleID: "com.apple.Spotlight")
+        let spotlightAction = bridge.processKeyEvent(keyCode: 13, characters: "w", flags: [], isAutoRepeat: false, bundleID: "com.apple.Spotlight")
+        #expect(spotlightAction == .replace(backspaces: 1, insert: "ư", repostOriginalKey: false))
+
+        // Secure Input transitions clear stale composition & recover V/E status (#83, #99)
+        bridge.updateFrontmostBundleID("com.apple.TextEdit")
+        _ = bridge.processKeyEvent(keyCode: 4, characters: "h", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 31, characters: "o", flags: [], isAutoRepeat: false)
+        _ = bridge.processKeyEvent(keyCode: 0, characters: "a", flags: [], isAutoRepeat: false)
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false, isSecureInputBlocked: true)
+        bridge.configure(config: .default, hasInputSourceConflict: false, hasExternalAppConflict: false, isSecureInputBlocked: false)
+        #expect(bridge.processKeyEvent(keyCode: 1, characters: "s", flags: [], isAutoRepeat: false) == .passThrough)
 
         // 2. Entering & leaving an external IME conflict MUST clear stale composition (#68)
         bridge.updateFrontmostBundleID("com.apple.TextEdit")

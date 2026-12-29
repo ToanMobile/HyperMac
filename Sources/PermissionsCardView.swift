@@ -199,7 +199,7 @@ public struct PermissionsCardView: View {
                             icon: "camera.fill",
                             iconColor: .secondary,
                             isGranted: permissionsManager.hasCamera,
-                            reason: tr("Chỉ bật camera chớp nhoáng khi bàn phím và chuột đứng yên đủ thời gian bạn cấu hình để kiểm tra bạn còn ngồi trước máy hay đã rời đi.", "Briefly checks the camera only after keyboard and mouse stay idle to auto-lock when you step away."),
+                            reason: tr("Lấy mẫu ngắn tối đa 3 khung hình cục bộ (~0,7s làm nóng, không lưu video) sau khi bàn phím/chuột đứng yên đủ thời gian cấu hình hoặc khi bạn bấm Kiểm tra ngay.", "Briefly samples up to 3 local frames (~0.7s warmup, nothing recorded) after idle timeout or when you click Check Now."),
                             actionTitle: tr("Cấp quyền Camera", "Grant Camera"),
                             action: {
                                 permissionsManager.openCameraSettings()

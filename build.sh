@@ -7,69 +7,55 @@ echo "║          HyperMac — Build Script         ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
+# Parse CLI flags BEFORE Step 0 so flag order (`--universal --no-run` vs `--no-run --universal`) never matters.
+BUILD_UNIVERSAL=false
+NO_RUN=false
+if [ "$CI" = "true" ]; then
+    NO_RUN=true
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --universal) BUILD_UNIVERSAL=true ;;
+        --no-run) NO_RUN=true ;;
+    esac
+done
+
+is_bundle_running() {
+    local bundle_id="$1"
+    swift -e 'import AppKit; exit(NSRunningApplication.runningApplications(withBundleIdentifier: CommandLine.arguments[1]).isEmpty ? 1 : 0)' "$bundle_id" >/dev/null 2>&1
+}
+
 graceful_quit_app() {
-    local proc_name="$1"
-    local bundle_id="$2"
-    if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
+    local bundle_id="$1"
+    if ! is_bundle_running "$bundle_id"; then
         return 0
     fi
 
-    # 1. Request normal AppKit termination via NSRunningApplication.terminate() (does not require
-    #    Automation permission and triggers applicationWillTerminate on both pre-2.0.7 HyperMac and
-    #    standalone PresenceLock). Fall back to osascript if swift is unavailable.
-    if command -v swift >/dev/null 2>&1; then
-        swift -e "import AppKit; for app in NSRunningApplication.runningApplications(withBundleIdentifier: \"$bundle_id\") { _ = app.terminate() }" >/dev/null 2>&1 || true
-    else
-        osascript -e "if application id \"$bundle_id\" is running then tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
-    fi
+    # Request normal AppKit termination strictly by bundle identifier (never by bare process name,
+    # and without requiring Automation permission) so applicationWillTerminate flushes fan/battery/
+    # clipboard/PresenceLock state cleanly.
+    swift -e 'import AppKit; for app in NSRunningApplication.runningApplications(withBundleIdentifier: CommandLine.arguments[1]) { _ = app.terminate() }' "$bundle_id" >/dev/null 2>&1 || true
 
-    # Wait up to 8s for graceful shutdown (covers FanHardware 4s helper timeout + battery/clipboard flush).
-    for _ in $(seq 1 80); do
-        if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
+    # Wait up to 15s (covers 2-fan Macs with sequential 4s helper timeouts + verification + battery cleanup).
+    for _ in $(seq 1 150); do
+        if ! is_bundle_running "$bundle_id"; then
             return 0
         fi
         sleep 0.1
     done
 
-    # 2. Escalate to SIGTERM and wait up to 3s.
-    pkill -TERM -x "$proc_name" 2>/dev/null || true
-    for _ in $(seq 1 30); do
-        if ! pgrep -x "$proc_name" >/dev/null 2>&1; then
-            return 0
-        fi
-        sleep 0.1
-    done
-
-    # 3. Last resort force kill.
-    pkill -9 -x "$proc_name" 2>/dev/null || true
-    sleep 0.2
-}
-
-retire_standalone_presencelock() {
-    # Remove legacy System Events login item (best-effort) and standalone bundle so reboot
-    # never relaunches a second PresenceLock process alongside HyperMac.
-    osascript -e 'tell application "System Events" to if exists (first login item whose name is "PresenceLock") then delete (every login item whose name is "PresenceLock")' >/dev/null 2>&1 || true
-    if [ -d /Applications/PresenceLock.app ]; then
-        echo "🧹 Retiring standalone /Applications/PresenceLock.app (merged into HyperMac)..."
-        rm -rf /Applications/PresenceLock.app 2>/dev/null || true
-    fi
+    echo "❌ ${bundle_id} vẫn đang hoàn tất dọn dẹp phần cứng sau 15 giây — hủy cài đặt để tránh cắt ngang cleanup." >&2
+    exit 1
 }
 
 # ── Step 0: Terminate existing instances gracefully ──
-if [ "$CI" != "true" ] && [ "$1" != "--no-run" ]; then
+if [ "$NO_RUN" != "true" ]; then
     echo "🛑 Stopping any running instances gracefully..."
-    graceful_quit_app "HyperMac" "com.opensource.hypermac"
-    graceful_quit_app "PresenceLock" "com.local.PresenceLock"
-    pkill -9 DisplayControl 2>/dev/null || true
+    graceful_quit_app "com.opensource.hypermac"
+    graceful_quit_app "com.local.PresenceLock"
 fi
 
 # ── Step 1: Build (Default: Apple Silicon chip M / Optional: --universal) ──
-BUILD_UNIVERSAL=false
-for arg in "$@"; do
-    if [ "$arg" = "--universal" ]; then
-        BUILD_UNIVERSAL=true
-    fi
-done
 
 if [ "$BUILD_UNIVERSAL" = "true" ]; then
     echo "🔨 Building HyperMac (Release - Universal 2: arm64 + x86_64)..."
@@ -171,7 +157,7 @@ cat > "${CONTENTS}/Info.plist" << 'PLIST'
     <key>NSAppleEventsUsageDescription</key>
     <string>HyperMac sử dụng AppleEvents để điều khiển các ứng dụng và màn hình.</string>
     <key>NSCameraUsageDescription</key>
-    <string>HyperMac chỉ bật camera khi bàn phím và chuột đứng yên đủ thời gian bạn cấu hình để kiểm tra có người ngồi tại bàn hay không và tự động khóa màn hình (Command+Control+Q) khi bạn rời đi.</string>
+    <string>HyperMac lấy mẫu ngắn tối đa 3 khung hình cục bộ bằng Apple Vision (~0,7 giây làm nóng, không ghi video hay gửi ra ngoài) khi bàn phím/chuột đứng yên đủ thời gian bạn cấu hình hoặc khi bạn bấm Kiểm tra ngay, để tự khóa màn hình (Command+Control+Q) khi bạn rời đi.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key>
     <true/>
 </dict>
@@ -221,16 +207,18 @@ if [ -f "${BUILD_DIR}/HyperMac.dmg" ]; then
     echo "✅ Package created: ${BUILD_DIR}/HyperMac.dmg"
 fi
 
-if [ "$CI" = "true" ] || [ "$1" = "--no-run" ]; then
+if [ "$NO_RUN" = "true" ]; then
     echo "📦 CI build completed. Artifacts are ready at: ${BUILD_DIR}/HyperMac.zip & ${BUILD_DIR}/HyperMac.dmg"
     exit 0
 fi
 
 # ── Step 4: Install to /Applications/ ──
+# Note: Do NOT delete standalone /Applications/PresenceLock.app or its login item here —
+# HyperMac reads its preferences & login status on launch, migrates Launch at Login first,
+# and only then safely retires the verified com.local.PresenceLock bundle and login item.
 echo "🚀 Installing to /Applications/HyperMac.app..."
-graceful_quit_app "HyperMac" "com.opensource.hypermac"
-graceful_quit_app "PresenceLock" "com.local.PresenceLock"
-pkill -9 DisplayControl 2>/dev/null || true
+graceful_quit_app "com.opensource.hypermac"
+graceful_quit_app "com.local.PresenceLock"
 STAGE="/Applications/HyperMac.app.new.$$"
 BACKUP="/Applications/HyperMac.app.bak.$$"
 rm -rf "${STAGE}" "${BACKUP}"
@@ -245,7 +233,6 @@ if ! mv "${STAGE}" /Applications/HyperMac.app; then
     exit 1
 fi
 rm -rf /Applications/DisplayControl.app 2>/dev/null || true
-retire_standalone_presencelock
 
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."

@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
@@ -28,37 +29,42 @@ struct PresenceLockIntegrationTests {
         let first = PresenceLockMigration.migrateIfNeeded(
             from: legacy,
             to: target,
-            isLegacyLoginItemActive: { true }
+            isLegacyLoginItemActive: { _ in true },
+            verifyBundle: { _ in true }
         )
         #expect(first.didMigrateSettings == true)
         #expect(first.shouldEnableLaunchAtLogin == true)
+        #expect(first.shouldRetireLegacyArtifacts == true)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 3.0)
         #expect(target.integer(forKey: "PresenceLock.activeSchedule.endMinutes") == 1070)
 
-        // Login migration flag MUST NOT be marked complete until LaunchAtLoginManager confirms success (#66)
+        // Login migration flag MUST NOT be marked complete until HyperMac registration + retirement succeed (#66, #93)
         #expect(target.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) == false)
         let retryBeforeConfirm = PresenceLockMigration.migrateIfNeeded(
             from: legacy,
             to: target,
-            isLegacyLoginItemActive: { true }
+            isLegacyLoginItemActive: { _ in true },
+            verifyBundle: { _ in true }
         )
         #expect(retryBeforeConfirm.didMigrateSettings == false)
         #expect(retryBeforeConfirm.shouldEnableLaunchAtLogin == true)
 
-        // Once HyperMac registration succeeds, markLoginMigrationCompleted prevents repeated work
+        // Once HyperMac registration + retirement succeed, markLoginMigrationCompleted prevents repeated work
         PresenceLockMigration.markLoginMigrationCompleted(in: target)
         target.set(15.0, forKey: "PresenceLock.checkIntervalSeconds")
         let second = PresenceLockMigration.migrateIfNeeded(
             from: legacy,
             to: target,
-            isLegacyLoginItemActive: { true }
+            isLegacyLoginItemActive: { _ in true },
+            verifyBundle: { _ in true }
         )
         #expect(second.didMigrateSettings == false)
         #expect(second.shouldEnableLaunchAtLogin == false)
         #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 15.0)
     }
 
-    @Test func presenceLockMigrationRespectsExistingHyperMacKeysAndDisabledLogin() {
+    @Test func presenceLockMigrationMigratesMissingGroupsHandlesSMAppServiceAndIndeterminateAutomation() {
+        // 1. Existing interval MUST NOT block migrating missing schedule (#95)
         let legacySuite = "com.opensource.hypermac.tests.legacy2.\(UUID().uuidString)"
         let targetSuite = "com.opensource.hypermac.tests.target2.\(UUID().uuidString)"
         let legacy = UserDefaults(suiteName: legacySuite)!
@@ -69,20 +75,55 @@ struct PresenceLockIntegrationTests {
         }
 
         legacy.set(3.0, forKey: "PresenceLock.checkIntervalSeconds")
+        legacy.set(true, forKey: "PresenceLock.activeSchedule.enabled")
+        legacy.set(540, forKey: "PresenceLock.activeSchedule.startMinutes")
+        legacy.set(1070, forKey: "PresenceLock.activeSchedule.endMinutes")
         legacy.set("/Applications/PresenceLock.app", forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath")
         legacy.set(false, forKey: "PresenceLock.launchAtLogin.userDisabled")
 
         target.set(20.0, forKey: "PresenceLock.checkIntervalSeconds")
 
-        // Authoritative login-item check returning false overrides stale historical preference (#66)
+        // Even when System Events returns false (SMAppService-only registration #86), active SMAppService record
+        // with verified bundle STILL migrates Launch at Login!
         let res = PresenceLockMigration.migrateIfNeeded(
             from: legacy,
             to: target,
-            isLegacyLoginItemActive: { false }
+            isLegacyLoginItemActive: { _ in false },
+            verifyBundle: { _ in true }
         )
-        #expect(res.didMigrateSettings == false)
-        #expect(res.shouldEnableLaunchAtLogin == false)
-        #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 20.0)
+        #expect(res.didMigrateSettings == true)
+        #expect(target.double(forKey: "PresenceLock.checkIntervalSeconds") == 20.0) // preserved
+        #expect(target.integer(forKey: "PresenceLock.activeSchedule.endMinutes") == 1070) // migrated!
+        #expect(res.shouldEnableLaunchAtLogin == true)
+
+        // 2. When System Events is unavailable (nil) and verified bundle exists without autoRegisteredBundlePath,
+        //    migration stays pending (NOT marked complete) so manual login items aren't lost (#94)
+        let legacySuite3 = "com.opensource.hypermac.tests.legacy3.\(UUID().uuidString)"
+        let targetSuite3 = "com.opensource.hypermac.tests.target3.\(UUID().uuidString)"
+        let legacy3 = UserDefaults(suiteName: legacySuite3)!
+        let target3 = UserDefaults(suiteName: targetSuite3)!
+        defer {
+            legacy3.removePersistentDomain(forName: legacySuite3)
+            target3.removePersistentDomain(forName: targetSuite3)
+        }
+        let indeterminate = PresenceLockMigration.migrateIfNeeded(
+            from: legacy3,
+            to: target3,
+            isLegacyLoginItemActive: { _ in nil },
+            verifyBundle: { _ in true }
+        )
+        #expect(indeterminate.loginStatusIndeterminate == true)
+        #expect(target3.bool(forKey: PresenceLockMigration.loginMigratedFlagKey) == false)
+
+        // 3. retireVerifiedLegacyBundle refuses to trash an unverified bundle (#89 P0)
+        var trashed = false
+        let refused = PresenceLockMigration.retireVerifiedLegacyBundle(
+            at: "/Applications",
+            verifyBundle: { _ in false },
+            trashAction: { _ in trashed = true }
+        )
+        #expect(refused == false)
+        #expect(trashed == false)
     }
 
     @Test func activeScheduleDefaultWeekdaysAndDST() {
@@ -209,15 +250,24 @@ struct PresenceLockIntegrationTests {
         #expect(mgr1.isInhibitedByHyperMac == true)
         #expect(mgr1.snapshot.state == .pausedByUser)
 
-        // 2. Camera-less Mac MUST NOT start monitor or request camera permission (#56, #72)
+        // 2. Camera-less Mac MUST NOT start monitor or request camera permission (#56, #72),
+        //    AND connecting/disconnecting a camera later MUST reconcile automatically without opening popover (#79, #96)
         let suite2 = "com.opensource.hypermac.tests.plnocam.\(UUID().uuidString)"
         let defaults2 = UserDefaults(suiteName: suite2)!
         defer { defaults2.removePersistentDomain(forName: suite2) }
 
-        let delayedChecker = MockDelayedPermissionChecker()
+        final class CameraBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var connected = false
+            func set(_ v: Bool) { lock.lock(); connected = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return connected }
+        }
+        let cameraBox = CameraBox()
+        var permSyncCount = 0
+
         let activity2 = MockActivityManager()
         let monitor2 = PresenceMonitor(
-            checker: delayedChecker,
+            checker: MockAuthorizedChecker(),
             screenLocker: DryRunScreenLocker(),
             sessionObserver: MockUnlockedSessionObserver(),
             timerScheduler: MockTimerScheduler(),
@@ -230,14 +280,55 @@ struct PresenceLockIntegrationTests {
             monitor: monitor2,
             defaults: defaults2,
             observeHyperMacManagers: false,
-            cameraHardwareProvider: { false }
+            cameraHardwareProvider: { cameraBox.get() },
+            onFeatureToggleRefreshPermissions: { permSyncCount += 1 }
         )
         mgr2.startIfEnabled()
         for _ in 0..<6 { await Task.yield() }
         #expect(mgr2.hasCameraHardware == false)
         #expect(mgr2.snapshot.state == .idle)
-        #expect(delayedChecker.requestCount == 0)
         #expect(activity2.beginCount == 0)
+
+        // Attach external camera -> AVCaptureDevice.wasConnectedNotification auto-starts monitoring!
+        cameraBox.set(true)
+        NotificationCenter.default.post(name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        for _ in 0..<8 { await Task.yield() }
+        #expect(mgr2.hasCameraHardware == true)
+        #expect(mgr2.snapshot.state == .monitoring)
+        #expect(permSyncCount == 1)
+
+        // Detach camera -> AVCaptureDevice.wasDisconnectedNotification auto-stops monitoring!
+        cameraBox.set(false)
+        NotificationCenter.default.post(name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+        for _ in 0..<8 { await Task.yield() }
+        #expect(mgr2.hasCameraHardware == false)
+        #expect(mgr2.snapshot.state == .idle)
+        #expect(permSyncCount == 2)
+        mgr2.stopSync()
+
+        // 2b. Scheduled absent check drives DryRunScreenLocker and increments lock counts (#105)
+        let dryRunLocker = DryRunScreenLocker()
+        let capturingScheduler = MockCapturingTimerScheduler()
+        let absentMonitor = PresenceMonitor(
+            checkIntervalSeconds: 5,
+            activeSchedule: .defaultOfficeHours,
+            checker: MockMutableOutcomeChecker(outcome: .absent),
+            screenLocker: dryRunLocker,
+            sessionObserver: MockUnlockedSessionObserver(),
+            timerScheduler: capturingScheduler,
+            clock: MockFixedClock(date: monday10),
+            activityManager: MockActivityManager(),
+            inputIdleProvider: MockIdleProvider(),
+            calendar: utc
+        )
+        await absentMonitor.start()
+        #expect(absentMonitor.snapshot.state == .monitoring)
+        capturingScheduler.fireLatest()
+        for _ in 0..<8 { await Task.yield() }
+        #expect(dryRunLocker.lockTriggerCount == 1)
+        #expect(absentMonitor.snapshot.autoLockCount == 1)
+        #expect(absentMonitor.snapshot.isDryRun == true)
+        #expect(absentMonitor.snapshot.state == .monitoring)
 
         // 3. Permission request interrupted by inhibition cycle MUST resume monitoring once granted (#70)
         let suite3 = "com.opensource.hypermac.tests.plperm.\(UUID().uuidString)"
@@ -491,6 +582,20 @@ private final class MockTimerToken: CancellableToken {
 private final class MockTimerScheduler: TimerScheduling {
     func schedule(after seconds: TimeInterval, action: @escaping @MainActor () -> Void) -> CancellableToken {
         MockTimerToken()
+    }
+}
+
+@MainActor
+private final class MockCapturingTimerScheduler: TimerScheduling {
+    private var latestAction: (@MainActor () -> Void)?
+    func schedule(after seconds: TimeInterval, action: @escaping @MainActor () -> Void) -> CancellableToken {
+        latestAction = action
+        return MockTimerToken()
+    }
+    func fireLatest() {
+        let action = latestAction
+        latestAction = nil
+        action?()
     }
 }
 

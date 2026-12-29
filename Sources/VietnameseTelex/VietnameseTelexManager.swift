@@ -96,7 +96,11 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     private var frontmostBundleID: String = ""
     private var hasInputSourceConflict: Bool = false
     private var hasExternalAppConflict: Bool = false
+    private var isSecureInputBlocked: Bool = false
+    private var boundaryFocusedElementToken: UInt? = nil
     private var onToggleVietnamese: (@Sendable () -> Void)?
+    private var onSecureInputCleared: (@Sendable () -> Void)?
+    internal var focusedTargetResolverOverride: (() -> (bundleID: String, spotlightPID: pid_t?, isHyperMacKeyWindow: Bool, focusedURL: URL?, elementToken: UInt?))? = nil
 
     /// Single reused privateState source for the entire lifetime (avoids macOS memory leak).
     private let eventSource: CGEventSource? = CGEventSource(stateID: .privateState)
@@ -112,27 +116,36 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         config: VietnameseTelexConfig,
         hasInputSourceConflict: Bool,
         hasExternalAppConflict: Bool,
+        isSecureInputBlocked: Bool = false,
         frontmostBundleID: String? = nil,
-        onToggleVietnamese: (@Sendable () -> Void)? = nil
+        onToggleVietnamese: (@Sendable () -> Void)? = nil,
+        onSecureInputCleared: (@Sendable () -> Void)? = nil
     ) {
         lock.lock()
-        let conflictChanged = (self.hasInputSourceConflict != hasInputSourceConflict)
+        let stateChanged = (self.hasInputSourceConflict != hasInputSourceConflict)
             || (self.hasExternalAppConflict != hasExternalAppConflict)
+            || (self.isSecureInputBlocked != isSecureInputBlocked)
         session.updateConfig(config)
         self.hasInputSourceConflict = hasInputSourceConflict
         self.hasExternalAppConflict = hasExternalAppConflict
-        if conflictChanged {
+        self.isSecureInputBlocked = isSecureInputBlocked
+        if stateChanged {
             session.resetContext()
             modifierDetector.cancel()
+            boundaryFocusedElementToken = nil
         }
         if let frontmostBundleID {
             if self.frontmostBundleID != frontmostBundleID {
                 self.frontmostBundleID = frontmostBundleID
                 session.resetContext()
+                boundaryFocusedElementToken = nil
             }
         }
         if let onToggleVietnamese {
             self.onToggleVietnamese = onToggleVietnamese
+        }
+        if let onSecureInputCleared {
+            self.onSecureInputCleared = onSecureInputCleared
         }
         lock.unlock()
     }
@@ -141,6 +154,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         lock.lock()
         frontmostBundleID = bundleID
         session.resetContext()
+        boundaryFocusedElementToken = nil
         lock.unlock()
     }
 
@@ -164,6 +178,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
     public func clearContext() {
         lock.lock()
         session.resetContext()
+        boundaryFocusedElementToken = nil
         lock.unlock()
     }
 
@@ -172,6 +187,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         lock.lock()
         modifierDetector.cancel()
         session.resetContext()
+        boundaryFocusedElementToken = nil
         lock.unlock()
     }
 
@@ -180,6 +196,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         let held = CGEventSource.flagsState(.combinedSessionState).rawValue & VietnameseTelexRules.relevantModifierMask
         lock.lock()
         session.resetContext()
+        boundaryFocusedElementToken = nil
         modifierDetector = ModifierTapDetector(prev: held, armed: false)
         lock.unlock()
     }
@@ -194,10 +211,11 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         let activeFeature = session.config.isFeatureEnabled && session.config.toggleHotkeyEnabled
         let target = activeFeature ? VietnameseTelexRules.defaultToggleModifierMask : 0
         if modifierDetector.handleFlags(mods, target: target) {
-            if !hasInputSourceConflict && !hasExternalAppConflict {
+            if !hasInputSourceConflict && !hasExternalAppConflict && !isSecureInputBlocked {
                 shouldToggle = true
                 toggleHandler = onToggleVietnamese
                 session.resetContext()
+                boundaryFocusedElementToken = nil
             }
         }
         lock.unlock()
@@ -213,27 +231,67 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         characters: String,
         flags: CGEventFlags,
         isAutoRepeat: Bool,
-        bundleID: String? = nil
+        bundleID: String? = nil,
+        focusedURL: URL? = nil,
+        focusedElementToken: UInt? = nil
     ) -> VietnameseSessionAction {
+        var secureClearedHandler: (@Sendable () -> Void)? = nil
+
         lock.lock()
-        defer { lock.unlock() }
-        let activeBundleID = bundleID ?? frontmostBundleID
-        if VietnameseTelexRules.isRemoteDesktopClient(activeBundleID) {
+        if isSecureInputBlocked {
+            // Receiving a real keyDown through the session tap proves Secure Input ended.
+            isSecureInputBlocked = false
             session.resetContext()
+            modifierDetector.cancel()
+            boundaryFocusedElementToken = nil
+            secureClearedHandler = onSecureInputCleared
+        }
+
+        let activeBundleID = bundleID ?? frontmostBundleID
+        if VietnameseTelexRules.isRemoteDesktopClient(activeBundleID, focusedURL: focusedURL) {
+            session.resetContext()
+            boundaryFocusedElementToken = nil
+            lock.unlock()
+            secureClearedHandler?()
             return .passThrough
         }
         guard session.config.isFeatureEnabled,
               session.config.isVietnameseEnabled,
               !hasInputSourceConflict,
               !hasExternalAppConflict else {
+            lock.unlock()
+            secureClearedHandler?()
             return .passThrough
         }
-        return session.handleKeyDown(
+
+        var elementChanged = false
+        if keyCode == 51, session.hasPendingReopenOrUndo,
+           let savedToken = boundaryFocusedElementToken,
+           let currentToken = focusedElementToken,
+           savedToken != currentToken {
+            elementChanged = true
+        }
+
+        let wasEmpty = session.isEmpty
+        let action = session.handleKeyDown(
             keyCode: keyCode,
             characters: characters,
             flags: flags,
-            isAutoRepeat: isAutoRepeat
+            isAutoRepeat: isAutoRepeat,
+            focusedElementChanged: elementChanged
         )
+
+        if session.hasPendingReopenOrUndo {
+            if !wasEmpty, boundaryFocusedElementToken == nil {
+                boundaryFocusedElementToken = focusedElementToken
+            }
+        } else {
+            boundaryFocusedElementToken = nil
+        }
+
+        lock.unlock()
+        secureClearedHandler?()
+        return action
     }
 
     /// Entry point invoked from `KeyInterceptor`'s `eventTapCallback`.
@@ -257,11 +315,39 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         let chars = length > 0 ? String(utf16CodeUnits: buffer, count: length) : ""
         let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
+        // Resolve actual focused target BEFORE passthrough policy so:
+        // - Non-activating panels (Spotlight, MenuBarDrawerPanel, HyperMac popover) keep Vietnamese
+        //   input even when a Remote Desktop/VM app is frontmost.
+        // - Ordinary browser tabs running Chrome Remote Desktop (`remotedesktop.google.com`) pass through.
+        // - Focus-changing boundaries ('.' or Space advancing to another field) never reopen prior field's word.
+        lock.lock()
+        let cachedFrontmost = frontmostBundleID
+        let shouldQueryFocusForBoundary = (keyCode == 51 && session.hasPendingReopenOrUndo)
+            || (!session.isEmpty && (keyCode == 49 || (chars.count == 1 && !chars.first!.isLetter)))
+        let shouldQueryTarget = VietnameseTelexRules.isRemoteDesktopClient(cachedFrontmost)
+            || VietnameseTelexRules.isBrowserBundle(cachedFrontmost)
+            || shouldQueryFocusForBoundary
+        lock.unlock()
+
+        let resolvedTarget: (bundleID: String, spotlightPID: pid_t?, isHyperMacKeyWindow: Bool, focusedURL: URL?, elementToken: UInt?)?
+        if let override = focusedTargetResolverOverride {
+            resolvedTarget = override()
+        } else if shouldQueryTarget {
+            resolvedTarget = resolveFocusedTarget(includeBrowserURL: true)
+        } else if Thread.isMainThread, MainActor.assumeIsolated({ NSApp.keyWindow != nil }) {
+            resolvedTarget = ("com.opensource.hypermac", nil, true, nil, nil)
+        } else {
+            resolvedTarget = nil
+        }
+
         let action = processKeyEvent(
             keyCode: keyCode,
             characters: chars,
             flags: event.flags,
-            isAutoRepeat: isAutoRepeat
+            isAutoRepeat: isAutoRepeat,
+            bundleID: resolvedTarget?.bundleID,
+            focusedURL: resolvedTarget?.focusedURL,
+            focusedElementToken: resolvedTarget?.elementToken
         )
 
         switch action {
@@ -274,7 +360,8 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 proxy: proxy,
                 backspaces: backspaces,
                 insert: insert,
-                originalEvent: repostOriginalKey ? event : nil
+                originalEvent: repostOriginalKey ? event : nil,
+                preResolvedTarget: resolvedTarget
             )
             return nil
         }
@@ -282,7 +369,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
 
     // MARK: - Target Resolution & CGEvent Emission
 
-    private func resolveFocusedBundleAndSpotlightPID() -> (bundleID: String, spotlightPID: pid_t?, isHyperMacKeyWindow: Bool) {
+    private func resolveFocusedTarget(
+        includeBrowserURL: Bool
+    ) -> (bundleID: String, spotlightPID: pid_t?, isHyperMacKeyWindow: Bool, focusedURL: URL?, elementToken: UInt?) {
         let isHyperMacKey: Bool
         if Thread.isMainThread {
             isHyperMacKey = MainActor.assumeIsolated { NSApp.keyWindow != nil }
@@ -290,22 +379,28 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             isHyperMacKey = false
         }
         if isHyperMacKey {
-            return ("com.opensource.hypermac", nil, true)
+            return ("com.opensource.hypermac", nil, true, nil, nil)
         }
 
         // Check system-wide focused AX element first so non-activating panels like Spotlight are detected
-        // even when Safari/Chrome/Excel remains NSWorkspace.frontmostApplication.
+        // even when Safari/Chrome/RDP remains NSWorkspace.frontmostApplication.
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(axSystemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedObj = focusedRef,
            CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
             let focusedEl = focusedObj as! AXUIElement
+            AXUIElementSetMessagingTimeout(focusedEl, 0.05)
+            let token = CFHash(focusedEl)
             var focusedPID: pid_t = 0
             if AXUIElementGetPid(focusedEl, &focusedPID) == .success, focusedPID > 0 {
                 if let app = NSRunningApplication(processIdentifier: focusedPID),
-                   let bid = app.bundleIdentifier?.lowercased(), !bid.isEmpty {
-                    let spotPID: pid_t? = (bid == "com.apple.spotlight") ? focusedPID : nil
-                    return (bid, spotPID, bid == "com.opensource.hypermac")
+                   let bid = app.bundleIdentifier, !bid.isEmpty {
+                    let lowered = bid.lowercased()
+                    let spotPID: pid_t? = (lowered == "com.apple.spotlight") ? focusedPID : nil
+                    let url: URL? = (includeBrowserURL && VietnameseTelexRules.isBrowserBundle(bid))
+                        ? extractFocusedWebURL(from: focusedEl)
+                        : nil
+                    return (bid, spotPID, lowered == "com.opensource.hypermac", url, token)
                 }
             }
         }
@@ -313,20 +408,48 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         lock.lock()
         let fallback = frontmostBundleID
         lock.unlock()
-        return (fallback, nil, fallback == "com.opensource.hypermac")
+        return (fallback, nil, fallback.lowercased() == "com.opensource.hypermac", nil, nil)
+    }
+
+    /// Walks up at most 12 AX parent hops from the focused element inside a browser to find the
+    /// enclosing `AXWebArea`'s `AXURL` (used solely to detect Chrome Remote Desktop tabs).
+    private func extractFocusedWebURL(from element: AXUIElement) -> URL? {
+        var current: AXUIElement = element
+        for _ in 0..<12 {
+            AXUIElementSetMessagingTimeout(current, 0.03)
+            var urlRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(current, "AXURL" as CFString, &urlRef) == .success,
+               let urlObj = urlRef {
+                if let url = urlObj as? URL {
+                    return url
+                }
+                if let str = urlObj as? String, let url = URL(string: str) {
+                    return url
+                }
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentObj = parentRef,
+                  CFGetTypeID(parentObj) == AXUIElementGetTypeID() else {
+                break
+            }
+            current = parentObj as! AXUIElement
+        }
+        return nil
     }
 
     private func emitReplacement(
         proxy: CGEventTapProxy,
         backspaces: Int,
         insert: String,
-        originalEvent: CGEvent?
+        originalEvent: CGEvent?,
+        preResolvedTarget: (bundleID: String, spotlightPID: pid_t?, isHyperMacKeyWindow: Bool, focusedURL: URL?, elementToken: UInt?)? = nil
     ) {
         lock.lock()
         let fixAuto = session.config.fixAutocomplete
         lock.unlock()
 
-        let target = resolveFocusedBundleAndSpotlightPID()
+        let target = preResolvedTarget ?? resolveFocusedTarget(includeBrowserURL: false)
         let strategy: AutocompleteFixStrategy = fixAuto
             ? VietnameseTelexRules.autocompleteFix(
                 for: target.bundleID,
@@ -489,6 +612,7 @@ public final class VietnameseTelexManager: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var secureInputTimer: Timer?
+    private var isPopoverOpen = false
     private var isStarted = false
 
     public var menuBarBadge: String? {
@@ -594,22 +718,40 @@ public final class VietnameseTelexManager: ObservableObject {
     }
 
     public func setPopoverVisible(_ visible: Bool) {
+        isPopoverOpen = visible
         if visible {
             refreshStatus()
-            if secureInputTimer == nil {
-                let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.refreshStatus()
-                    }
+        } else {
+            bridge.clearContext()
+        }
+        updateSecureInputPollingTimer()
+    }
+
+    private func updateSecureInputPollingTimer() {
+        let shouldPoll: Bool
+        if isPopoverOpen {
+            shouldPoll = true
+        } else if case .secureInputBlocked = status {
+            // Keep polling while Secure Input is active so the V/E menu bar badge returns
+            // promptly after leaving a password field even without an app switch.
+            shouldPoll = true
+        } else {
+            shouldPoll = false
+        }
+
+        if shouldPoll {
+            guard secureInputTimer == nil else { return }
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshStatus()
                 }
-                timer.tolerance = 0.4
-                RunLoop.main.add(timer, forMode: .common)
-                secureInputTimer = timer
             }
+            timer.tolerance = 0.4
+            RunLoop.main.add(timer, forMode: .common)
+            secureInputTimer = timer
         } else {
             secureInputTimer?.invalidate()
             secureInputTimer = nil
-            bridge.clearContext()
         }
     }
 
@@ -704,6 +846,9 @@ public final class VietnameseTelexManager: ObservableObject {
         let hasAX = isAccessibilityGrantedProvider()
         let hasTap = isTapActiveProvider()
 
+        let sip = secureInputPIDProvider()
+        let isSecureBlocked = (sip != nil)
+
         let newStatus: VietnameseTelexStatus
         if !config.isFeatureEnabled {
             newStatus = .disabled
@@ -714,7 +859,7 @@ public final class VietnameseTelexManager: ObservableObject {
             newStatus = .conflictingInputSource(name: name)
         } else if let appName = conflictingApp {
             newStatus = .conflictingExternalApp(name: appName)
-        } else if let sip = secureInputPIDProvider() {
+        } else if let sip {
             let appName = NSRunningApplication(processIdentifier: sip)?.localizedName ?? "PID \(sip)"
             newStatus = .secureInputBlocked(appName: appName)
         } else {
@@ -725,10 +870,18 @@ public final class VietnameseTelexManager: ObservableObject {
             config: config,
             hasInputSourceConflict: isConflictingTIS,
             hasExternalAppConflict: conflictingApp != nil,
+            isSecureInputBlocked: isSecureBlocked,
             onToggleVietnamese: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self?.toggleVietnameseMode()
+                    }
+                }
+            },
+            onSecureInputCleared: { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.refreshStatus()
                     }
                 }
             }
@@ -738,6 +891,7 @@ public final class VietnameseTelexManager: ObservableObject {
         if changed {
             status = newStatus
         }
+        updateSecureInputPollingTimer()
         if notifyMenuBar && changed {
             onMenuBarUpdate?()
         }

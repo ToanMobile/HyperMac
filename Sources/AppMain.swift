@@ -228,11 +228,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
             RunLoop.main.run(until: Date().addingTimeInterval(waitSec))
 
-            if let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
-                hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-                if let png = bitmap.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: out))
-                }
+            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                fputs("❌ Failed to allocate preview bitmap.\n", stderr)
+                exit(1)
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                fputs("❌ Failed to encode preview PNG.\n", stderr)
+                exit(1)
+            }
+            do {
+                try png.write(to: URL(fileURLWithPath: out))
+            } catch {
+                fputs("❌ Failed to write preview PNG to \(out): \(error.localizedDescription)\n", stderr)
+                exit(1)
             }
             NSApp.terminate(nil)
             return

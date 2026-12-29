@@ -31,7 +31,7 @@ HyperMac hiển thị tình trạng cấp quyền trong tab **Màn hình**. Bạ
 | Quyền hoặc thành phần | Dùng cho | Nếu bỏ qua |
 | --- | --- | --- |
 | **Trợ năng (Accessibility)** | Bộ gõ Tiếng Việt (Telex/VNI), phím tắt toàn hệ thống, chia và chuyển cửa sổ, gom thanh menu, thao tác Finder. | Bộ gõ Tiếng Việt và các tính năng cần đọc hoặc điều khiển giao diện sẽ bị giới hạn. |
-| **Camera** | Tự khóa màn hình khi rời bàn (`PresenceLock` — chỉ chụp 1 khung hình cục bộ sau khi bàn phím/chuột đứng yên đủ giây cấu hình, không ghi hình/không gửi ra ngoài). | Tắt tự khóa màn hình theo camera; các tính năng khác hoạt động bình thường. |
+| **Camera** | Tự khóa màn hình khi rời bàn (`PresenceLock` — mở camera ngắn ~0,7s làm nóng, đánh giá tối đa 3 khung hình cục bộ bằng Apple Vision sau khi bàn phím/chuột đứng yên đủ giây cấu hình hoặc khi bạn bấm **Kiểm tra ngay**; không ghi video hay gửi ra ngoài). | Tắt tự khóa màn hình theo camera; các tính năng khác hoạt động bình thường. |
 | **Ghi màn hình (Screen Recording)** | Chụp màn hình, quét chữ từ ảnh chụp và xem trước cửa sổ trong AltTab. | AltTab vẫn có thể hiện biểu tượng ứng dụng. Chụp màn hình và OCR từ màn hình cần quyền này. |
 | **Ghi âm thanh hệ thống** | Chỉnh hoặc tắt âm thanh đầu ra của từng ứng dụng. | Bộ trộn âm lượng không điều chỉnh được âm thanh của ứng dụng. |
 | **Helper phần cứng (SMC)** | Điều khiển quạt và các chế độ giới hạn sạc cần ghi vào SMC. Cài helper cần xác thực quản trị. | Các chế độ cần helper không hoạt động. Khả năng giới hạn sạc qua hệ thống còn tùy máy. |

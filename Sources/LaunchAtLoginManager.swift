@@ -96,12 +96,14 @@ public class LaunchAtLoginManager: ObservableObject {
         }
     }
 
-    /// Queries whether a legacy standalone login item (e.g. `"PresenceLock"`) is registered in System Events.
-    /// Returns `nil` when System Events cannot be queried (e.g. Automation permission denied).
-    nonisolated public static func isLegacyLoginItemActive(name: String) -> Bool? {
+    /// Queries whether a legacy standalone login item at an exact verified bundle path is registered
+    /// in System Events. Returns `nil` when System Events cannot be queried (e.g. Automation denied).
+    nonisolated public static func isLegacyLoginItemActive(bundlePath: String) -> Bool? {
+        let escaped = bundlePath.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "System Events"
-            return exists (first login item whose name is "\(name)")
+            return exists (first login item whose path is "\(escaped)")
         end tell
         """
         guard let result = runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -112,16 +114,21 @@ public class LaunchAtLoginManager: ObservableObject {
         return nil
     }
 
-    /// Best-effort removal of a legacy standalone login item (e.g. `"PresenceLock"`) after HyperMac takes over.
-    nonisolated public static func removeLegacyLoginItem(name: String) {
+    /// Removes a legacy standalone login item matching the exact verified bundle path.
+    /// Returns `true` only when System Events confirmed no matching item remains.
+    @discardableResult
+    nonisolated public static func removeLegacyLoginItem(bundlePath: String) -> Bool {
+        let escaped = bundlePath.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "System Events"
-            if exists (first login item whose name is "\(name)") then
-                delete (every login item whose name is "\(name)")
+            if exists (first login item whose path is "\(escaped)") then
+                delete (every login item whose path is "\(escaped)")
             end if
+            return not (exists (first login item whose path is "\(escaped)"))
         end tell
         """
-        runAppleScript(script)
+        return runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
     }
 
     nonisolated private static var currentAppPath: String {

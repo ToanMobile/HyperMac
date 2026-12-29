@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // HyperMac — PresenceLock Manager (Integrates PresenceMonitor into HyperMac)
 
+import AppKit
 import AVFoundation
 import Combine
 import Foundation
@@ -26,8 +27,14 @@ public final class PresenceLockManager: ObservableObject {
     private let defaults: UserDefaults
     private let cameraHardwareProvider: @Sendable () -> Bool
     private let onFeatureToggleRefreshPermissions: @MainActor () -> Void
+    private let shouldPerformLegacyMigration: Bool
+    private let intervalStoreForReload: CheckIntervalStoring?
+    private let scheduleStoreForReload: ActiveScheduleStoring?
     private var cancellables: Set<AnyCancellable> = []
+    private var deviceObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var pendingMonitorTask: Task<Void, Never>?
+    private var migrationTask: Task<Void, Never>?
     private var transitionGeneration: UInt64 = 0
     private var isStarted = false
     private var userManuallyPaused = false
@@ -40,28 +47,6 @@ public final class PresenceLockManager: ObservableObject {
         let isPreview = ProcessInfo.processInfo.environment["HYPERMAC_PREVIEW"] == "1"
         let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || ProcessInfo.processInfo.arguments.contains(where: { $0.contains("xctest") || $0.contains("swiftpm-testing-helper") })
-
-        if !isPreview && !isTesting {
-            // Stop any running standalone PresenceLock (e.g. after ZIP/DMG drag-install) so two
-            // monitors never compete for the camera or lock the screen independently.
-            PresenceLockMigration.retireRunningStandalonePresenceLock()
-            let migration = PresenceLockMigration.migrateIfNeeded(
-                isLegacyLoginItemActive: {
-                    LaunchAtLoginManager.isLegacyLoginItemActive(name: PresenceLockMigration.legacyLoginItemName)
-                }
-            )
-            if migration.shouldEnableLaunchAtLogin {
-                // Always invoke setEnabled(true) rather than trusting stale cached `isEnabled`,
-                // and mark login migration complete ONLY once registration is confirmed active.
-                LaunchAtLoginManager.shared.setEnabled(true) { succeeded in
-                    guard succeeded else { return }
-                    PresenceLockMigration.markLoginMigrationCompleted()
-                    DispatchQueue.global(qos: .utility).async {
-                        LaunchAtLoginManager.removeLegacyLoginItem(name: PresenceLockMigration.legacyLoginItemName)
-                    }
-                }
-            }
-        }
 
         let intervalStore = UserDefaultsCheckIntervalStore()
         let scheduleStore = UserDefaultsActiveScheduleStore()
@@ -85,7 +70,10 @@ public final class PresenceLockManager: ObservableObject {
             cameraHardwareProvider: { AVCaptureDevice.default(for: .video) != nil },
             onFeatureToggleRefreshPermissions: {
                 PermissionsManager.shared.refreshStatus()
-            }
+            },
+            shouldPerformLegacyMigration: !isPreview && !isTesting,
+            intervalStoreForReload: intervalStore,
+            scheduleStoreForReload: scheduleStore
         )
     }
 
@@ -94,12 +82,18 @@ public final class PresenceLockManager: ObservableObject {
         defaults: UserDefaults = .standard,
         observeHyperMacManagers: Bool = false,
         cameraHardwareProvider: @escaping @Sendable () -> Bool = { AVCaptureDevice.default(for: .video) != nil },
-        onFeatureToggleRefreshPermissions: @escaping @MainActor () -> Void = {}
+        onFeatureToggleRefreshPermissions: @escaping @MainActor () -> Void = {},
+        shouldPerformLegacyMigration: Bool = false,
+        intervalStoreForReload: CheckIntervalStoring? = nil,
+        scheduleStoreForReload: ActiveScheduleStoring? = nil
     ) {
         self.monitor = monitor
         self.defaults = defaults
         self.cameraHardwareProvider = cameraHardwareProvider
         self.onFeatureToggleRefreshPermissions = onFeatureToggleRefreshPermissions
+        self.shouldPerformLegacyMigration = shouldPerformLegacyMigration
+        self.intervalStoreForReload = intervalStoreForReload
+        self.scheduleStoreForReload = scheduleStoreForReload
         self.hasCameraHardware = cameraHardwareProvider()
 
         if defaults.object(forKey: Self.featureEnabledKey) != nil {
@@ -234,7 +228,136 @@ public final class PresenceLockManager: ObservableObject {
     public func startIfEnabled() {
         guard !isStarted else { return }
         isStarted = true
-        reconcileMonitorState()
+        installCameraHardwareObservers()
+        if shouldPerformLegacyMigration {
+            installStandalonePresenceLockWatcher()
+            startLegacyMigrationThenMonitor()
+        } else {
+            reconcileMonitorState()
+        }
+    }
+
+    private func installCameraHardwareObservers() {
+        guard deviceObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        for name in [
+            AVCaptureDevice.wasConnectedNotification,
+            AVCaptureDevice.wasDisconnectedNotification,
+        ] {
+            deviceObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.handleCameraHardwareChanged()
+                    }
+                }
+            )
+        }
+    }
+
+    private func installStandalonePresenceLockWatcher() {
+        guard workspaceObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            ws.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == PresenceLockMigration.legacyBundleIdentifier else {
+                    return
+                }
+                _ = app.terminate()
+            }
+        )
+    }
+
+    private func handleCameraHardwareChanged() {
+        let nowHasCamera = cameraHardwareProvider()
+        let changed = (nowHasCamera != hasCameraHardware)
+        hasCameraHardware = nowHasCamera
+        if changed {
+            onFeatureToggleRefreshPermissions()
+        }
+        if isStarted {
+            reconcileMonitorState()
+        }
+    }
+
+    /// Runs standalone PresenceLock termination + settings/login migration asynchronously (never
+    /// blocking the main thread with AppleScript at launch!), reloads migrated settings into
+    /// `PresenceMonitor`, and only retires the verified standalone login item and bundle after
+    /// HyperMac's own Launch at Login is confirmed active.
+    private func startLegacyMigrationThenMonitor() {
+        let needsWork = !defaults.bool(forKey: PresenceLockMigration.migratedFlagKey)
+            || !defaults.bool(forKey: PresenceLockMigration.loginMigratedFlagKey)
+            || !NSRunningApplication.runningApplications(withBundleIdentifier: PresenceLockMigration.legacyBundleIdentifier).isEmpty
+        guard needsWork else {
+            reconcileMonitorState()
+            return
+        }
+
+        migrationTask?.cancel()
+        migrationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 1. Wait for any running standalone PresenceLock to exit & flush its preferences.
+            _ = await PresenceLockMigration.waitForStandaloneTermination(maxWaitSeconds: 3.0)
+            guard !Task.isCancelled, self.isStarted else { return }
+
+            // 2. Run preference + login-item inspection off the main thread so System Events
+            //    AppleScript never stalls app launch.
+            let migration: PresenceLockMigrationResult = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .utility).async {
+                    let result = PresenceLockMigration.migrateIfNeeded(
+                        isLegacyLoginItemActive: { bundlePath in
+                            LaunchAtLoginManager.isLegacyLoginItemActive(bundlePath: bundlePath)
+                        }
+                    )
+                    cont.resume(returning: result)
+                }
+            }
+            guard !Task.isCancelled, self.isStarted else { return }
+
+            // 3. Reload newly migrated interval/schedule into the live monitor before starting it.
+            if migration.didMigrateSettings {
+                if let migratedInterval = self.intervalStoreForReload?.loadCheckIntervalSeconds() {
+                    self.monitor.updateCheckInterval(migratedInterval)
+                }
+                if let migratedSchedule = self.scheduleStoreForReload?.loadActiveSchedule() {
+                    self.monitor.updateActiveSchedule(migratedSchedule)
+                }
+            }
+
+            // 4. Start monitoring immediately with the migrated settings.
+            self.reconcileMonitorState()
+
+            // 5. Migrate Launch at Login and retire verified legacy login item & bundle ONLY
+            //    after each step is confirmed successful.
+            let legacyPath = migration.legacyBundlePath
+            if migration.shouldEnableLaunchAtLogin {
+                LaunchAtLoginManager.shared.setEnabled(true) { succeeded in
+                    guard succeeded else { return }
+                    DispatchQueue.global(qos: .utility).async {
+                        let loginRemoved = LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: legacyPath)
+                        let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
+                        if loginRemoved && bundleRetired {
+                            DispatchQueue.main.async {
+                                PresenceLockMigration.markLoginMigrationCompleted()
+                            }
+                        }
+                    }
+                }
+            } else if migration.shouldRetireLegacyArtifacts {
+                DispatchQueue.global(qos: .utility).async {
+                    let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
+                    if bundleRetired {
+                        DispatchQueue.main.async {
+                            PresenceLockMigration.markLoginMigrationCompleted()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public func setFeatureEnabled(_ enabled: Bool) {
@@ -246,6 +369,7 @@ public final class PresenceLockManager: ObservableObject {
         userManuallyPaused = false
         if enabled {
             isStarted = true
+            installCameraHardwareObservers()
         }
         reconcileMonitorState()
     }
@@ -255,8 +379,11 @@ public final class PresenceLockManager: ObservableObject {
             let hadCamera = hasCameraHardware
             hasCameraHardware = cameraHardwareProvider()
             monitor.reconcileSessionLockState()
-            if hasCameraHardware != hadCamera && isStarted {
-                reconcileMonitorState()
+            if hasCameraHardware != hadCamera {
+                onFeatureToggleRefreshPermissions()
+                if isStarted {
+                    reconcileMonitorState()
+                }
             } else if hasCameraHardware && isFeatureEnabled && !isInhibitedByHyperMac && !userManuallyPaused {
                 monitor.refreshPermissionIfNeeded()
             }
@@ -267,9 +394,17 @@ public final class PresenceLockManager: ObservableObject {
 
     public func stopSync() {
         commitAllPendingInputs()
+        migrationTask?.cancel()
+        migrationTask = nil
         pendingMonitorTask?.cancel()
         pendingMonitorTask = nil
         transitionGeneration &+= 1
+        let nc = NotificationCenter.default
+        for obs in deviceObservers { nc.removeObserver(obs) }
+        deviceObservers.removeAll()
+        let ws = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { ws.removeObserver(obs) }
+        workspaceObservers.removeAll()
         isStarted = false
         monitor.stop()
     }

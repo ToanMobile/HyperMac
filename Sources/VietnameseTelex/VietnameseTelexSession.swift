@@ -101,7 +101,7 @@ public enum AutocompleteFixStrategy: Equatable, Sendable {
 }
 
 public enum VietnameseTelexRules {
-    public static let relevantModifierMask: UInt64 = CGEventFlags([.maskControl, .maskAlternate, .maskShift, .maskCommand]).rawValue
+    public static let relevantModifierMask: UInt64 = CGEventFlags([.maskControl, .maskAlternate, .maskShift, .maskCommand, .maskSecondaryFn]).rawValue
     public static let defaultToggleModifierMask: UInt64 = CGEventFlags([.maskControl, .maskShift]).rawValue
 
     private static let nbspPrefixes = [
@@ -159,9 +159,27 @@ public enum VietnameseTelexRules {
         ClientPolicy.forcePassthroughBundleIDs.map { $0.lowercased() }
     )
 
+    private static let browserBundlePrefixes: [String] = [
+        "com.google.chrome", "com.microsoft.edgemac", "com.microsoft.edge",
+        "com.brave.browser", "company.thebrowser.", "com.vivaldi.",
+        "com.operasoftware.opera", "ru.yandex.desktop.yandex-browser",
+        "org.chromium.chromium", "com.apple.safari", "org.mozilla.firefox",
+        "app.zen-browser.", "com.kagi.kagimacos",
+    ]
+
+    public static func isBrowserBundle(_ bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        let lowered = bundleID.lowercased()
+        return browserBundlePrefixes.contains { lowered.hasPrefix($0) }
+    }
+
     /// Returns true for Remote Desktop / VM / screen-sharing apps (vendored `TelexCore.ClientPolicy`)
+    /// OR browser tabs hosting Chrome Remote Desktop (`ClientPolicy.isRemoteDesktopURL`)
     /// that forward raw scancodes rather than Unicode text payloads.
-    public static func isRemoteDesktopClient(_ bundleID: String?) -> Bool {
+    public static func isRemoteDesktopClient(_ bundleID: String?, focusedURL: URL? = nil) -> Bool {
+        if let focusedURL, ClientPolicy.isRemoteDesktopURL(focusedURL) {
+            return true
+        }
         guard let bundleID, !bundleID.isEmpty else { return false }
         if ClientPolicy.isRemoteDesktop(bundleID) { return true }
         let lowered = bundleID.lowercased()
@@ -234,6 +252,7 @@ public struct VietnameseTelexSession: Sendable {
     public private(set) var config: VietnameseTelexConfig
     private var trailingInsertedBoundaryCount: Int = 0
     private var lastReopenableBoundaryWasInserted: Bool = false
+    private var pendingRestoreUndo: (restored: String, vietnamese: String, boundary: String)? = nil
 
     // macOS virtual keycodes
     private static let keyCodeReturn: Int64 = 36
@@ -280,10 +299,22 @@ public struct VietnameseTelexSession: Sendable {
         engine.resetContext()
         trailingInsertedBoundaryCount = 0
         lastReopenableBoundaryWasInserted = false
+        pendingRestoreUndo = nil
+    }
+
+    public mutating func forgetReopenSnapshot() {
+        engine.forgetLastCommit()
+        trailingInsertedBoundaryCount = 0
+        lastReopenableBoundaryWasInserted = false
+        pendingRestoreUndo = nil
     }
 
     public var isEmpty: Bool {
         engine.isEmpty
+    }
+
+    public var hasPendingReopenOrUndo: Bool {
+        (lastReopenableBoundaryWasInserted && trailingInsertedBoundaryCount > 0) || pendingRestoreUndo != nil
     }
 
     private mutating func applyConfigToEngine() {
@@ -316,7 +347,8 @@ public struct VietnameseTelexSession: Sendable {
         keyCode: Int64,
         characters: String,
         flags: CGEventFlags,
-        isAutoRepeat: Bool
+        isAutoRepeat: Bool,
+        focusedElementChanged: Bool = false
     ) -> VietnameseSessionAction {
         guard config.isFeatureEnabled && config.isVietnameseEnabled else {
             return .passThrough
@@ -350,18 +382,31 @@ public struct VietnameseTelexSession: Sendable {
 
         // Backspace (keyCode 51)
         if keyCode == Self.keyCodeBackspace {
-            if let undo = engine.takeRestoreUndo(), trailingInsertedBoundaryCount == 1 {
-                // Immediate Backspace right after a boundary auto-restore lets the user undo the restore
-                // only when they delete the boundary; leave engine clean and pass through normally if
-                // we aren't actively rewriting, or reopen last commit when boundary is deleted.
-                _ = undo
+            if focusedElementChanged {
+                // Focus moved to another field (e.g. a structured field consumed '.' or Space to advance focus):
+                // never undo or reopen the prior field's word!
+                forgetReopenSnapshot()
+                return .passThrough
             }
+            if let undo = pendingRestoreUndo, trailingInsertedBoundaryCount == 1 {
+                pendingRestoreUndo = nil
+                trailingInsertedBoundaryCount = 0
+                lastReopenableBoundaryWasInserted = false
+                engine.restoreUndoApplied()
+                let totalBackspaces = undo.restored.count + undo.boundary.count
+                return .replace(
+                    backspaces: totalBackspaces,
+                    insert: undo.vietnamese + undo.boundary,
+                    repostOriginalKey: false
+                )
+            }
+            pendingRestoreUndo = nil
             if !engine.isEmpty {
                 let action = engine.backspace()
                 return mapEngineAction(action, repostOriginalKey: false)
             }
             // Only reopen a committed word across a SINGLE text-inserting boundary (Space / printable
-            // punctuation) — never across Tab or Return/Enter which may change focus or submit fields.
+            // punctuation) — never across Tab or Return/Enter or focus-changing boundaries.
             if lastReopenableBoundaryWasInserted && trailingInsertedBoundaryCount > 0 {
                 trailingInsertedBoundaryCount -= 1
                 if trailingInsertedBoundaryCount == 0 && engine.canReopenLastCommit {
@@ -383,10 +428,11 @@ public struct VietnameseTelexSession: Sendable {
             engine.resetContext()
             trailingInsertedBoundaryCount = 0
             lastReopenableBoundaryWasInserted = false
+            pendingRestoreUndo = nil
             return mapBoundaryAction(action)
         }
 
-        // Space (keyCode 49) — inserts text in the same field, eligible for 1-step reopen.
+        // Space (keyCode 49) — inserts text in the same field, eligible for 1-step reopen / restore-undo.
         if keyCode == Self.keyCodeSpace {
             let hadWord = !engine.isEmpty
             let action = engine.commitBoundary(autoRestore: config.smartEnglishRestore, boundary: " ")
@@ -394,8 +440,16 @@ public struct VietnameseTelexSession: Sendable {
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                if let undo = engine.takeRestoreUndo() {
+                    pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: " ")
+                } else {
+                    pendingRestoreUndo = nil
+                }
             } else if lastReopenableBoundaryWasInserted {
                 trailingInsertedBoundaryCount += 1
+                pendingRestoreUndo = nil
+            } else {
+                pendingRestoreUndo = nil
             }
             return mapBoundaryAction(action)
         }
@@ -419,6 +473,7 @@ public struct VietnameseTelexSession: Sendable {
         if isLetter || isVniDigit || isBracketVowel {
             trailingInsertedBoundaryCount = 0
             lastReopenableBoundaryWasInserted = false
+            pendingRestoreUndo = nil
             let action = engine.feed(ch)
             return mapEngineAction(action, repostOriginalKey: false)
         }
@@ -431,8 +486,16 @@ public struct VietnameseTelexSession: Sendable {
             if hadWord {
                 trailingInsertedBoundaryCount = 1
                 lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
+                if let undo = engine.takeRestoreUndo() {
+                    pendingRestoreUndo = (restored: undo.restored, vietnamese: undo.vietnamese, boundary: String(ch))
+                } else {
+                    pendingRestoreUndo = nil
+                }
             } else if lastReopenableBoundaryWasInserted {
                 trailingInsertedBoundaryCount += 1
+                pendingRestoreUndo = nil
+            } else {
+                pendingRestoreUndo = nil
             }
             return mapBoundaryAction(action)
         }
