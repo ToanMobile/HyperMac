@@ -157,13 +157,46 @@ fileprivate class AppleSiliconHIDReader {
 
 // MARK: - AppleSMC Core Temperature Reader
 
-private struct SMCSensorKey {
-    enum Group { case cpu, gpu, battery, nand, hotspot }
+struct SMCSensorKey: Equatable, Sendable {
+    enum Group: Equatable, Sendable { case cpu, gpu, battery, nand, hotspot }
     let code: UInt32
     let name: String
     let label: String
     let group: Group
     let dataType: UInt32
+}
+
+/// Pure, testable monotonic catalog merger: preserves exact catalog order, never erases
+/// previously discovered keys on transient failures, and numbers GPU labels consistently by catalog order (#489, #490).
+enum FanSensorCatalogMerge {
+    static func merge(
+        existing: [SMCSensorKey],
+        newlyFound: [SMCSensorKey],
+        catalogOrder: [String]
+    ) -> [SMCSensorKey] {
+        var byCode: [UInt32: SMCSensorKey] = [:]
+        for k in existing { byCode[k.code] = k }
+        for k in newlyFound { byCode[k.code] = k }
+
+        let rank: [String: Int] = Dictionary(
+            catalogOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let sorted = byCode.values.sorted { a, b in
+            let ra = rank[a.name] ?? Int.max
+            let rb = rank[b.name] ?? Int.max
+            if ra != rb { return ra < rb }
+            return a.name < b.name
+        }
+        var gpuIdx = 0
+        return sorted.map { k in
+            if k.group == .gpu {
+                gpuIdx += 1
+                return SMCSensorKey(code: k.code, name: k.name, label: "GPU \(gpuIdx)", group: .gpu, dataType: k.dataType)
+            }
+            return k
+        }
+    }
 }
 
 /// Đọc nhiệt độ nhân CPU/GPU thật từ AppleSMC (kiểu `flt `) — cùng nguồn với Macs Fan Control / Stats.
@@ -240,8 +273,10 @@ enum FanSensorQuorum {
 
 private final class SMCTempReader {
     private var conn: io_connect_t = 0
-    private var keys: [SMCSensorKey]?   // nil = chưa dò
-    private var discoveredByCode: [UInt32: SMCSensorKey] = [:]
+    private var keys: [SMCSensorKey] = []
+    private var needsInitialDiscovery = true
+    private var supplementaryProbeCount = 0
+    private var nextSupplementaryProbeAt: TimeInterval = 0
     private var lastGood: [UInt32: Double] = [:]
     fileprivate var safetyOutcome: FanSafetySMCOutcome = .noSensors(hotspotPeak: nil)
 
@@ -276,7 +311,9 @@ private final class SMCTempReader {
         let kr = IOConnectCallStructMethod(conn, 2, inp, 80, &out, &outSize)
         if kr != KERN_SUCCESS {
             IOServiceClose(conn); conn = 0
-            keys = nil
+            needsInitialDiscovery = true
+            supplementaryProbeCount = 0
+            nextSupplementaryProbeAt = 0
             return nil
         }
         return out[40] == 0 ? out : nil
@@ -393,19 +430,45 @@ private final class SMCTempReader {
         return found
     }
 
+    private func expectedCatalogOrder() -> [String] {
+        if PlatformArch.isIntel {
+            return [
+                "TC0P", "TC0D", "TC0E", "TC0F", "TC0H", "TC0C", "TC1C", "TC2C", "TC3C", "TC4C", "TC5C", "TC6C", "TC7C",
+                "TG0D", "TG0P", "TG0H", "TG1D", "TGDD",
+                "TB0T", "TH0x", "Th0P", "Tm0P", "Tp0P", "TA0P",
+            ]
+        }
+        let cat = Self.catalog(for: Self.chipGeneration())
+        return cat.cpu.map(\.key) + cat.gpu + ["TB0T", "TH0x", "TW0P", "TPMP"]
+    }
+
     /// Đọc nhiệt độ CPU, GPU và cảm biến phụ trợ từ SMC (hỗ trợ cả Apple Silicon M1–M5 và Mac Intel).
     func read() -> (cpu: [SensorReading], gpu: [SensorReading], battery: Double, nand: Double, hotspot: Double) {
-        let shouldProbe = (keys == nil)
-            || (PlatformArch.isAppleSilicon && Self.chipGeneration() != 0 && (
-                !(keys?.contains(where: { $0.group == .cpu }) ?? false)
-                || !(keys?.contains(where: { $0.group == .gpu }) ?? false)
-            ))
+        let now = ProcessInfo.processInfo.systemUptime
+        let hasCPU = keys.contains(where: { $0.group == .cpu })
+        let knowsChipCatalog = PlatformArch.isIntel || Self.chipGeneration() != 0
+        let catalogOrder = expectedCatalogOrder()
+        let missingCatalogKeys = keys.count < catalogOrder.count
+        let shouldProbe: Bool
+        if needsInitialDiscovery {
+            shouldProbe = true
+        } else if !hasCPU && knowsChipCatalog {
+            // Keep retrying while 0 CPU keys have been found on a catalogued chip.
+            shouldProbe = now >= nextSupplementaryProbeAt
+        } else if missingCatalogKeys && supplementaryProbeCount < 5 && now >= nextSupplementaryProbeAt {
+            shouldProbe = true
+        } else {
+            shouldProbe = false
+        }
         if shouldProbe {
-            // Merge discovered keys monotonically so transient discovery failures NEVER erase a previously known sensor group (#475).
-            for k in discover() {
-                discoveredByCode[k.code] = k
+            let found = discover()
+            let wasInitial = needsInitialDiscovery
+            needsInitialDiscovery = false
+            keys = FanSensorCatalogMerge.merge(existing: keys, newlyFound: found, catalogOrder: catalogOrder)
+            if !wasInitial && hasCPU {
+                supplementaryProbeCount += 1
             }
-            keys = Array(discoveredByCode.values)
+            nextSupplementaryProbeAt = now + 15
         }
         var cpu: [SensorReading] = [], gpu: [SensorReading] = []
         var bat: Double = 0, nand: Double = 0, hot: Double = 0
@@ -417,7 +480,7 @@ private final class SMCTempReader {
         var hasOverTempReading = false
         let sp78Type = Self.fourCC("sp78")
 
-        for k in keys ?? [] {
+        for k in keys {
             var sample: Double?
             let isSP78 = (k.dataType == sp78Type)
             let byteCount: UInt32 = isSP78 ? 2 : 4

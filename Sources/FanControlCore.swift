@@ -229,7 +229,8 @@ final class FanControlCore: @unchecked Sendable {
         token: UInt64,
         rollbackIDs: [Int]? = nil,
         floorToLiveActual: Bool = false,
-        enforceHotBoostFloor: Bool = false
+        enforceHotBoostFloor: Bool = false,
+        onBoostAdjustments: (@Sendable ([Int: Int], Bool) -> Void)? = nil
     ) -> FanOperationResult {
         apply(
             target: .proportional(ratio),
@@ -237,7 +238,8 @@ final class FanControlCore: @unchecked Sendable {
             token: token,
             rollbackIDs: rollbackIDs,
             floorToLiveActual: floorToLiveActual,
-            enforceHotBoostFloor: enforceHotBoostFloor
+            enforceHotBoostFloor: enforceHotBoostFloor,
+            onBoostAdjustments: onBoostAdjustments
         )
     }
 
@@ -247,7 +249,8 @@ final class FanControlCore: @unchecked Sendable {
         token: UInt64,
         rollbackIDs: [Int]? = nil,
         floorToLiveActual: Bool = false,
-        enforceHotBoostFloor: Bool = false
+        enforceHotBoostFloor: Bool = false,
+        onBoostAdjustments: (@Sendable ([Int: Int], Bool) -> Void)? = nil
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
         let ids = Array(Set((rollbackIDs ?? []) + channels.map(\.id))).sorted()
@@ -280,6 +283,8 @@ final class FanControlCore: @unchecked Sendable {
         }
 
         var wroteAnyFan = false
+        var raisedByActual: [Int: Int] = [:]
+        var activatedHotFloor = false
         for idx in liveInitial.indices {
             let channel = liveInitial[idx]
             guard isCurrent(token) else {
@@ -294,8 +299,19 @@ final class FanControlCore: @unchecked Sendable {
                   stepChannels.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
-            // For Auto-Boost, re-floor remaining channels to live actual (System entry #436/#444) and 80% hot floor if >=95°C (#479).
+            // For Auto-Boost, separate live actual floor increases (#487/#497) from temporary 80% hot floor (#479/#495).
             let applyHotBoostFloor = enforceHotBoostFloor && (stepSample?.peak ?? 0) >= Self.lowSpeedMaxSafeTempC
+            if applyHotBoostFloor {
+                activatedHotFloor = true
+                // Revalidate already-written channels against the mandatory 80% hot boost floor (#495).
+                for w in 0..<idx {
+                    let ch = stepChannels[w]
+                    let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
+                    if targets[w] < hotMin {
+                        return fail(verdict: .unsafeTemperature(peak: stepSample!.peak, limit: Self.lowSpeedMaxSafeTempC))
+                    }
+                }
+            }
             if floorToLiveActual || applyHotBoostFloor {
                 for rem in idx..<stepChannels.count {
                     let ch = stepChannels[rem]
@@ -303,6 +319,7 @@ final class FanControlCore: @unchecked Sendable {
                         let floored = Int(min(max(ac.rounded(), ch.minimum), ch.maximum))
                         if floored > targets[rem] {
                             targets[rem] = floored
+                            raisedByActual[ch.id] = max(raisedByActual[ch.id] ?? 0, floored)
                         }
                     }
                     if applyHotBoostFloor {
@@ -352,13 +369,24 @@ final class FanControlCore: @unchecked Sendable {
                   actual.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
+            let verifySample = hardware.temperature()
             let verifyVerdict = Self.evaluateThermalSafety(
-                sample: hardware.temperature(),
+                sample: verifySample,
                 targets: targets,
                 channels: actual,
                 isWriteCheck: false
             )
             guard verifyVerdict == .safe else { return fail(verdict: verifyVerdict) }
+            // If temperature crossed >=95°C during verification, enforce 80% hot boost floor across ALL channels (#495).
+            if enforceHotBoostFloor, let peak = verifySample?.peak, peak >= Self.lowSpeedMaxSafeTempC {
+                activatedHotFloor = true
+                for (ch, rpm) in zip(actual, targets) {
+                    let hotMin = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum))
+                    if rpm < hotMin {
+                        return fail(verdict: .unsafeTemperature(peak: peak, limit: Self.lowSpeedMaxSafeTempC))
+                    }
+                }
+            }
             unverifiedFan = zip(liveInitial, targets).first { channel, targetRPM in
                 !actual.contains { $0.id == channel.id && $0.manual == true &&
                     $0.target.map { abs($0 - Double(targetRPM)) <= 5 } == true }
@@ -370,6 +398,7 @@ final class FanControlCore: @unchecked Sendable {
                 }
                 var appliedMap: [Int: Int] = [:]
                 for (ch, rpm) in zip(liveInitial, targets) { appliedMap[ch.id] = rpm }
+                onBoostAdjustments?(raisedByActual, activatedHotFloor)
                 return .applied(targets: appliedMap)
             }
             if attempt + 1 < attempts { pause() }
