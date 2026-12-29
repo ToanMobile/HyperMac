@@ -64,7 +64,7 @@ public struct PresenceLockCardView: View {
 
             // One-time confirmation banner when an SMAppService-only standalone PresenceLock.app exists
             // and HyperMac's Launch at Login is off (avoids silently guessing or silently losing startup).
-            if manager.needsLaunchAtLoginConfirmation {
+            if manager.needsLaunchAtLoginConfirmation && !manager.isBlockedByRunningStandalone {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "arrow.triangle.2.circlepath")
@@ -129,7 +129,7 @@ public struct PresenceLockCardView: View {
                             .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || manager.snapshot.state == .pausedScreenLocked)
 
                         Button {
                             manager.checkNow()
@@ -138,7 +138,7 @@ public struct PresenceLockCardView: View {
                                 .font(.system(size: FS.caption, weight: .medium))
                         }
                         .controlSize(.small)
-                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
+                        .disabled(!manager.isFeatureEnabled || !manager.hasCameraHardware || manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || manager.snapshot.state != .monitoring)
 
                         Spacer()
 
@@ -330,6 +330,7 @@ public struct PresenceLockCardView: View {
     private var headerIconName: String {
         guard manager.isFeatureEnabled else { return "lock.slash" }
         if !manager.hasCameraHardware { return "video.slash" }
+        if manager.isBlockedByRunningStandalone { return "exclamationmark.triangle.fill" }
         if manager.isInhibitedByHyperMac { return "cup.and.saucer.fill" }
         if hasActiveFailure { return "exclamationmark.triangle.fill" }
         switch manager.snapshot.state {
@@ -344,7 +345,7 @@ public struct PresenceLockCardView: View {
     private var headerIconColor: Color {
         guard manager.isFeatureEnabled else { return .secondary }
         if !manager.hasCameraHardware { return .secondary }
-        if manager.isInhibitedByHyperMac || hasActiveFailure { return Tone.warn }
+        if manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || hasActiveFailure { return Tone.warn }
         switch manager.snapshot.state {
         case .monitoring, .checking: return Color.accentColor
         case .permissionRequired: return Tone.warn
@@ -358,6 +359,9 @@ public struct PresenceLockCardView: View {
         }
         if !manager.hasCameraHardware {
             return tr("Không phát hiện camera trên máy Mac này", "No camera detected on this Mac")
+        }
+        if manager.isBlockedByRunningStandalone {
+            return tr("Bản PresenceLock cũ vẫn đang chạy — hãy thoát bản cũ", "Standalone PresenceLock is still running — quit it first")
         }
         if let reason = manager.inhibitReason {
             return reason
@@ -390,7 +394,7 @@ public struct PresenceLockCardView: View {
     private var subtitleColor: Color {
         guard manager.isFeatureEnabled else { return .secondary }
         if !manager.hasCameraHardware { return .secondary }
-        if manager.isInhibitedByHyperMac || hasActiveFailure || manager.snapshot.state == .permissionRequired {
+        if manager.isBlockedByRunningStandalone || manager.isInhibitedByHyperMac || hasActiveFailure || manager.snapshot.state == .permissionRequired {
             return Tone.warn
         }
         if manager.snapshot.state == .monitoring || manager.snapshot.state == .checking {

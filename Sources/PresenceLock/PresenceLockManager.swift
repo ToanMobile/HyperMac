@@ -40,6 +40,7 @@ public final class PresenceLockManager: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pendingMonitorTask: Task<Void, Never>?
     private var migrationTask: Task<Void, Never>?
+    private var migrationGeneration: UInt64 = 0
     private var transitionGeneration: UInt64 = 0
     private var isStarted = false
     private var userManuallyPaused = false
@@ -308,6 +309,8 @@ public final class PresenceLockManager: ObservableObject {
     /// Routes late launches of standalone `com.local.PresenceLock` through the exact same
     /// fail-closed blocking & termination path as initial startup so two monitors NEVER coexist.
     internal func handleLateStandaloneLaunch() {
+        migrationGeneration &+= 1
+        needsLaunchAtLoginConfirmation = false
         isBlockedByRunningStandalone = true
         reconcileMonitorState()
         startLegacyMigrationThenMonitor(forceCheck: true)
@@ -358,6 +361,9 @@ public final class PresenceLockManager: ObservableObject {
         }
 
         // Synchronously block PresenceMonitor BEFORE awaiting termination or reading legacy defaults.
+        migrationGeneration &+= 1
+        let migGen = migrationGeneration
+        needsLaunchAtLoginConfirmation = false
         isBlockedByRunningStandalone = true
         reconcileMonitorState()
 
@@ -367,7 +373,7 @@ public final class PresenceLockManager: ObservableObject {
 
             // 1. Wait for confirmed exit of any running standalone PresenceLock.
             let terminated = await self.standaloneTerminationProvider()
-            guard !Task.isCancelled, self.isStarted else { return }
+            guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
             guard terminated && !self.hasRunningStandaloneProvider() else {
                 // Fail closed: standalone is still running; do NOT migrate, start monitor, or trash bundle.
                 self.isBlockedByRunningStandalone = true
@@ -375,9 +381,9 @@ public final class PresenceLockManager: ObservableObject {
                 return
             }
 
-            // 2. Query System Events login item off the main thread (never blocking UI), then run
-            //    UserDefaults migration on MainActor (no non-Sendable UserDefaults capture across threads).
-            let hyperMacLoginEnabled = LaunchAtLoginManager.shared.isEnabled
+            // 2. Await authoritative HyperMac login status and query System Events off the main thread.
+            let hyperMacLoginEnabled = await LaunchAtLoginManager.shared.refreshSystemStatus()
+            guard !Task.isCancelled, self.isStarted, self.migrationGeneration == migGen else { return }
             let legacyPathCandidate: String = {
                 let legacy = UserDefaults(suiteName: PresenceLockMigration.legacyBundleIdentifier)
                 let saved = legacy?.string(forKey: "PresenceLock.launchAtLogin.autoRegisteredBundlePath") ?? ""
@@ -429,29 +435,30 @@ public final class PresenceLockManager: ObservableObject {
                 self.needsLaunchAtLoginConfirmation = true
             } else if migration.shouldEnableLaunchAtLogin {
                 LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
-                    guard let self, succeeded else { return }
+                    guard let self, succeeded, self.migrationGeneration == migGen,
+                          !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
                     let mustRemoveSystemEvents = migration.hasConfirmedSystemEventsLoginItem
                     DispatchQueue.global(qos: .utility).async { [weak self] in
                         if mustRemoveSystemEvents {
                             let loginRemoved = LaunchAtLoginManager.removeLegacyLoginItem(bundlePath: legacyPath)
-                            // Never trash the bundle if removing its confirmed System Events login item failed.
                             guard loginRemoved else { return }
                         }
                         let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
                         if bundleRetired {
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
+                                guard let self, self.migrationGeneration == migGen else { return }
                                 PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
                             }
                         }
                     }
                 }
             } else if migration.shouldRetireLegacyArtifacts {
+                guard !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     let bundleRetired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
                     if bundleRetired {
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.migrationGeneration == migGen else { return }
                             PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
                         }
                     }
@@ -462,15 +469,18 @@ public final class PresenceLockManager: ObservableObject {
 
     /// User confirmed enabling HyperMac Launch at Login to replace an SMAppService-only standalone app.
     public func confirmEnableLaunchAtLoginAndRetireLegacy() {
+        guard !isBlockedByRunningStandalone, !hasRunningStandaloneProvider() else { return }
         let legacyPath = pendingConfirmationLegacyBundlePath
+        let migGen = migrationGeneration
         LaunchAtLoginManager.shared.setEnabled(true) { [weak self] succeeded in
-            guard let self, succeeded else { return }
+            guard let self, succeeded, self.migrationGeneration == migGen,
+                  !self.isBlockedByRunningStandalone, !self.hasRunningStandaloneProvider() else { return }
             self.needsLaunchAtLoginConfirmation = false
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let retired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
                 if retired {
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.migrationGeneration == migGen else { return }
                         PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
                     }
                 }
@@ -480,13 +490,15 @@ public final class PresenceLockManager: ObservableObject {
 
     /// User chose not to enable HyperMac Launch at Login; retire verified old bundle and finish migration.
     public func dismissLaunchAtLoginConfirmationAndRetireLegacy() {
+        guard !isBlockedByRunningStandalone, !hasRunningStandaloneProvider() else { return }
         let legacyPath = pendingConfirmationLegacyBundlePath
+        let migGen = migrationGeneration
         needsLaunchAtLoginConfirmation = false
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let retired = PresenceLockMigration.retireVerifiedLegacyBundle(at: legacyPath)
             if retired {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.migrationGeneration == migGen else { return }
                     PresenceLockMigration.markLoginMigrationCompleted(in: self.defaults)
                 }
             }

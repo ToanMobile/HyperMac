@@ -183,10 +183,11 @@ public final class MacOSSystemSessionObserver: SystemSessionObserving {
                 self.scheduleUnlockProbe(remainingRetries: effectiveRetries - 1)
             } else {
                 self.remainingUnlockProbeRetries = 0
+                self.scheduleUnlockProbe(remainingRetries: 1)
             }
         }
         unlockProbeWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (effectiveRetries == 1 ? 5.0 : delay), execute: workItem)
     }
 
     private func cancelUnlockProbe() {

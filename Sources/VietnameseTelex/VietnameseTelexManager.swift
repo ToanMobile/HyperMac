@@ -192,7 +192,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         parentOf: (Node) -> (parent: Node?, ok: Bool)
     ) -> (url: URL?, traversalComplete: Bool) {
         var current = start
-        for _ in 0..<maxHops {
+        for _ in 0...maxHops {
             let roleResult = roleOf(current)
             if !roleResult.ok {
                 return (nil, false)
@@ -459,7 +459,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
         //   and equal (`activeFocusIdentity != nil && activeFocusIdentity == resolvedIdentity`).
         var elementChangedForBoundary = false
         if !session.isEmpty {
-            if activeFocusIdentity != resolvedIdentity {
+            if let prev = activeFocusIdentity, let curr = resolvedIdentity, prev != curr {
                 session.resetContext()
                 activeFocusIdentity = nil
             }
@@ -467,11 +467,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             if activeFocusIdentity == nil || resolvedIdentity == nil || activeFocusIdentity != resolvedIdentity {
                 elementChangedForBoundary = true
             }
-        } else if session.hasPendingReopenOrUndo {
-            if activeFocusIdentity != resolvedIdentity {
-                session.forgetReopenSnapshot()
-                activeFocusIdentity = nil
-            }
+        } else if let prev = activeFocusIdentity, let curr = resolvedIdentity, prev != curr {
+            session.resetContext()
+            activeFocusIdentity = nil
         }
 
         let action = session.handleKeyDown(
@@ -482,9 +480,9 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
             focusedElementChanged: elementChangedForBoundary
         )
 
-        if !session.isEmpty || session.hasPendingReopenOrUndo {
-            activeFocusIdentity = resolvedIdentity
-        } else {
+        if let curr = resolvedIdentity {
+            activeFocusIdentity = curr
+        } else if session.isEmpty && !session.hasPendingReopenOrUndo {
             activeFocusIdentity = nil
         }
 
@@ -715,7 +713,7 @@ public final class VietnameseTelexTapBridge: @unchecked Sendable {
                 var parentRef: CFTypeRef?
                 let err = AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef)
                 if err == .success, let parentObj = parentRef, CFGetTypeID(parentObj) == AXUIElementGetTypeID() {
-                    return (parentObj as! AXUIElement, true)
+                    return ((parentObj as! AXUIElement), true)
                 }
                 if err == .attributeUnsupported || err == .noValue {
                     return (nil, true)
@@ -897,6 +895,7 @@ public final class VietnameseTelexManager: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var secureInputTimer: Timer?
+    private var lastActivityTimestamp: TimeInterval = 0
     private var isPopoverOpen = false
     private var isStarted = false
 
@@ -1020,7 +1019,7 @@ public final class VietnameseTelexManager: ObservableObject {
             shouldPoll = true
         } else if case .secureInputBlocked = status {
             shouldPoll = true
-        } else if config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap {
+        } else if config.isFeatureEnabled && bridge.hasActiveCompositionOrArmedTap && (Date().timeIntervalSinceReferenceDate - lastActivityTimestamp <= 5.0) {
             shouldPoll = true
         } else {
             shouldPoll = false
@@ -1030,7 +1029,13 @@ public final class VietnameseTelexManager: ObservableObject {
             guard secureInputTimer == nil else { return }
             let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.refreshStatus()
+                    guard let self else { return }
+                    if self.isPopoverOpen { self.refreshStatus(); return }
+                    let blocked = { if case .secureInputBlocked = self.status { return true }; return false }()
+                    if (self.secureInputPIDProvider() != nil) != blocked { self.refreshStatus(); return }
+                    if !blocked && (Date().timeIntervalSinceReferenceDate - self.lastActivityTimestamp > 5.0) {
+                        self.secureInputTimer?.invalidate(); self.secureInputTimer = nil
+                    }
                 }
             }
             timer.tolerance = 0.1
@@ -1175,6 +1180,7 @@ public final class VietnameseTelexManager: ObservableObject {
             onActivityStateChanged: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
+                        self?.lastActivityTimestamp = Date().timeIntervalSinceReferenceDate
                         self?.updateSecureInputPollingTimer()
                     }
                 }

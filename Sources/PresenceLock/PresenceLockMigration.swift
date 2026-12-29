@@ -128,14 +128,9 @@ public enum PresenceLockMigration {
         let legacyRegisteredPath = legacyDefaults?.string(forKey: legacyAutoRegisteredPathKey) ?? ""
         let savedPathVerified = !legacyRegisteredPath.isEmpty && verifyBundle(legacyRegisteredPath)
         let defaultPathVerified = verifyBundle(legacyDefaultBundlePath)
-        let verifiedBundlePath: String
-        if savedPathVerified {
-            verifiedBundlePath = legacyRegisteredPath
-        } else if defaultPathVerified {
-            verifiedBundlePath = legacyDefaultBundlePath
-        } else {
-            verifiedBundlePath = ""
-        }
+        let verifiedCandidates = ([savedPathVerified ? legacyRegisteredPath : nil, defaultPathVerified ? legacyDefaultBundlePath : nil].compactMap { $0 })
+            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let verifiedBundlePath = verifiedCandidates.first ?? ""
         let hasVerifiedBundle = !verifiedBundlePath.isEmpty
 
         if targetDefaults.bool(forKey: loginMigratedFlagKey) {
@@ -166,7 +161,13 @@ public enum PresenceLockMigration {
         }
 
         let legacyUserDisabled = legacyDefaults?.bool(forKey: legacyUserDisabledLoginKey) ?? false
-        let liveStatus: Bool? = isLegacyLoginItemActive?(verifiedBundlePath)
+        var liveStatus: Bool? = false
+        var matchedPath = verifiedBundlePath
+        for candidate in verifiedCandidates {
+            let status = isLegacyLoginItemActive?(candidate)
+            if status == true { liveStatus = true; matchedPath = candidate; break }
+            if status == nil { liveStatus = nil }
+        }
 
         if liveStatus == true {
             return PresenceLockMigrationResult(
@@ -175,7 +176,7 @@ public enum PresenceLockMigration {
                 hasConfirmedSystemEventsLoginItem: true,
                 shouldRetireLegacyArtifacts: true,
                 needsLaunchAtLoginConfirmation: false,
-                legacyBundlePath: verifiedBundlePath,
+                legacyBundlePath: matchedPath,
                 loginStatusIndeterminate: false
             )
         }
@@ -277,12 +278,10 @@ public enum PresenceLockMigration {
         }
 
         let deadline = Date().addingTimeInterval(maxWaitSeconds)
-        while Date() < deadline {
-            if fetchApps().allSatisfy({ $0.isTerminated }) {
-                return true
-            }
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        while !Task.isCancelled && Date() < deadline {
+            if fetchApps().allSatisfy({ $0.isTerminated }) { return true }
+            guard (try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)) != nil else { return false }
         }
-        return fetchApps().allSatisfy({ $0.isTerminated })
+        return !Task.isCancelled && fetchApps().allSatisfy({ $0.isTerminated })
     }
 }

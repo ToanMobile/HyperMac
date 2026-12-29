@@ -47,13 +47,16 @@ let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle
 if apps.isEmpty {
     exit(0)
 }
-let pids = apps.map(\.processIdentifier)
+let pids = apps.map(\.processIdentifier).filter { $0 > 0 }
 for app in apps {
     _ = app.terminate()
 }
+if pids.isEmpty {
+    exit(0)
+}
 let deadline = Date().addingTimeInterval(15.0)
 while Date() < deadline {
-    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+    Thread.sleep(forTimeInterval: 0.1)
     let allDead = pids.allSatisfy { pid in
         if kill(pid, 0) == 0 { return false }
         return errno == ESRCH
@@ -77,14 +80,8 @@ exit(2)
     fi
 }
 
-# ── Step 0: Terminate existing instances gracefully ──
-if [ "$NO_RUN" != "true" ]; then
-    echo "🛑 Stopping any running instances gracefully..."
-    graceful_quit_app "com.opensource.hypermac"
-    graceful_quit_app "com.local.PresenceLock"
-fi
-
 # ── Step 1: Build (Default: Apple Silicon chip M / Optional: --universal) ──
+# Existing HyperMac / PresenceLock stay running until Step 4 (after build & bundle-ID checks pass).
 
 if [ "$BUILD_UNIVERSAL" = "true" ]; then
     echo "🔨 Building HyperMac (Release - Universal 2: arm64 + x86_64)..."
@@ -288,7 +285,7 @@ fi
 # ── Step 5: Launch ──
 echo "▶️ Launching /Applications/HyperMac.app..."
 open /Applications/HyperMac.app
-if [ -e "${BACKUP}" ]; then
+if [ -e "${BACKUP}" ] || [ -L "${BACKUP}" ]; then
     rm -rf "${BACKUP}" || true
 fi
 

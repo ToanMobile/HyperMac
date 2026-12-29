@@ -459,7 +459,8 @@ public struct VietnameseTelexSession: Sendable {
                     pendingRestoreUndo = nil
                 }
             } else if lastReopenableBoundaryWasInserted {
-                trailingInsertedBoundaryCount += 1
+                trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
+                lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
                 pendingRestoreUndo = nil
             } else {
                 pendingRestoreUndo = nil
@@ -505,7 +506,8 @@ public struct VietnameseTelexSession: Sendable {
                     pendingRestoreUndo = nil
                 }
             } else if lastReopenableBoundaryWasInserted {
-                trailingInsertedBoundaryCount += 1
+                trailingInsertedBoundaryCount = engine.canReopenLastCommit ? (trailingInsertedBoundaryCount + 1) : 0
+                lastReopenableBoundaryWasInserted = engine.canReopenLastCommit
                 pendingRestoreUndo = nil
             } else {
                 pendingRestoreUndo = nil
