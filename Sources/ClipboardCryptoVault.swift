@@ -6,11 +6,16 @@ import Security
 // MARK: - Hardware UUID Helper
 
 public enum HardwareDeviceID {
+    /// Pure derivation helper matching the pre-refactor `"hypermac-v2:\(rawUUID)"` SHA-256 formula.
+    public static func derive(rawUUID: String) -> String {
+        let digest = SHA256.hash(data: Data("hypermac-v2:\(rawUUID)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Returns a stable 64-char hex SHA-256 hash of macOS IOPlatformUUID (independent of iCloud/OS reinstall).
     public static func current() -> String {
         let rawUUID = readIOPlatformUUID() ?? readFallbackUUID()
-        let digest = SHA256.hash(data: Data("hypermac-v2:\(rawUUID)".utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return derive(rawUUID: rawUUID)
     }
 
     private static func readIOPlatformUUID() -> String? {

@@ -27,7 +27,19 @@ struct FanHelperTests {
               F0Mx) TYPE='flt '; VALUE=6000;;
               F1Mx) TYPE='flt '; VALUE=7000;;
               F0Tg|F1Tg) TYPE="${TARGET_TYPE:-flt }"; VALUE=3000;;
-              Ftst) [ -f "$FAN_TEST_DIR/Ftst" ] || { echo "$K [no data]"; exit 1; }; VALUE=$(cat "$FAN_TEST_DIR/$K");;
+              Ftst)
+                [ -f "$FAN_TEST_DIR/Ftst" ] || { echo "$K [no data]"; exit 1; }
+                if [ -f "$FAN_TEST_DIR/Ftst.delay" ]; then
+                    rem=$(cat "$FAN_TEST_DIR/Ftst.delay")
+                    if [ "$rem" -gt 0 ]; then
+                        echo $((rem - 1)) > "$FAN_TEST_DIR/Ftst.delay"
+                        VALUE=1
+                    else
+                        VALUE=$(cat "$FAN_TEST_DIR/$K")
+                    fi
+                else
+                    VALUE=$(cat "$FAN_TEST_DIR/$K")
+                fi;;
               F0Md|F1Md)
                 if [ -f "$FAN_TEST_DIR/$K.pending" ]; then
                     rm "$FAN_TEST_DIR/$K.pending"
@@ -70,6 +82,9 @@ struct FanHelperTests {
         }
         if environment["HAS_FTST"] == "1" {
             try "0".write(to: dir.appendingPathComponent("Ftst"), atomically: true, encoding: .utf8)
+            if let delayReads = environment["FTST_CLEAR_DELAY_READS"] {
+                try delayReads.write(to: dir.appendingPathComponent("Ftst.delay"), atomically: true, encoding: .utf8)
+            }
         }
         let task = Process(), pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -178,5 +193,12 @@ struct FanHelperTests {
             #expect(result.2.split(separator: "\n") == ["F0Md:01", "F0Md:00", "F1Md:00"])
             #expect(result.3 == ["0", "0"])
         }
+    }
+
+    @Test func delayedFtstClearingConfirmsAutoOnAppleSilicon() throws {
+        let result = try run(["fan-auto", "all"], environment: ["HAS_FTST": "1", "FTST_CLEAR_DELAY_READS": "2"])
+        #expect(result.0 == 0)
+        #expect(result.1.contains("FAN_AUTO_OK"))
+        #expect(result.3 == ["0", "0"])
     }
 }

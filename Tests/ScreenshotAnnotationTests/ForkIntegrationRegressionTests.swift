@@ -1,11 +1,33 @@
 import Carbon
 import CryptoKit
 import Foundation
+import IOKit
 import Testing
 @testable import HyperMac
 
 @Suite("ForkIntegrationRegressionTests")
 struct ForkIntegrationRegressionTests {
+    private static func independentLegacyDeviceID() -> String? {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching("IOPlatformExpertDevice")
+        )
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let cfVal = IORegistryEntryCreateCFProperty(
+            service,
+            kIOPlatformUUIDKey as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue(),
+              let raw = (cfVal as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: Data("hypermac-v2:\(raw)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     @Test func forkVersionHardwareDeviceIDAndTelexPresenceSymbolsValidate() throws {
         // AppVersion strictly validates bundle identity and non-empty version
         #expect(AppVersion.current == "2.0.7")
@@ -13,20 +35,23 @@ struct ForkIntegrationRegressionTests {
         #expect(AppVersion.resolve(bundleIdentifier: "com.opensource.hypermac", infoDictionary: ["CFBundleShortVersionString": "  "]) == "2.0.7")
         #expect(AppVersion.resolve(bundleIdentifier: "com.opensource.hypermac", infoDictionary: ["CFBundleShortVersionString": "2.1.0"]) == "2.1.0")
 
-        // HardwareDeviceID preserves exact 64-char SHA-256 hex derivation for existing encrypted clipboard vaults
-        let deviceID = HardwareDeviceID.current()
-        #expect(deviceID.count == 64)
-        #expect(deviceID.allSatisfy { $0.isHexDigit })
+        // Known pre-refactor SHA-256 vector for "hypermac-v2:TEST-UUID-1234" (#386)
+        #expect(HardwareDeviceID.derive(rawUUID: "TEST-UUID-1234") == "cb25b833eaa5e6d96e21051e1100281a406160e9e939fcab30719fa752e50864")
 
-        // Verify a vault sealed with the pre-refactor formula ("hypermac-vault-wrap-v1:\(deviceID):\(uid):\(user)")
-        // decrypts seamlessly via HardwareWrappedVaultKeyProvider + ClipboardCryptoVault
+        // Independently derive legacy device ID from IOKit IOPlatformUUID (does NOT call HardwareDeviceID.current())
+        let legacyDeviceID = try #require(Self.independentLegacyDeviceID())
+        #expect(HardwareDeviceID.current() == legacyDeviceID)
+        #expect(legacyDeviceID.count == 64)
+        #expect(legacyDeviceID.allSatisfy { $0.isHexDigit })
+
+        // Verify a vault sealed with the independently derived pre-refactor formula decrypts via HardwareWrappedVaultKeyProvider
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("hm-vault-compat-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let masterKey = SymmetricKey(size: .bits256)
         let uidMaterial = "\(getuid()):\(NSUserName())"
-        let ikm = SymmetricKey(data: Data("hypermac-vault-wrap-v1:\(deviceID):\(uidMaterial)".utf8))
+        let ikm = SymmetricKey(data: Data("hypermac-vault-wrap-v1:\(legacyDeviceID):\(uidMaterial)".utf8))
         let wrapKey = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: ikm,
             salt: Data("com.opensource.hypermac.clipvault.wrap".utf8),

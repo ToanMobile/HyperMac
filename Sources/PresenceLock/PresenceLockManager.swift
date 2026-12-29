@@ -73,6 +73,8 @@ public final class PresenceLockManager: ObservableObject {
     private let hasRunningStandaloneProvider: @MainActor () -> Bool
     private let intervalStoreForReload: CheckIntervalStoring?
     private let scheduleStoreForReload: ActiveScheduleStoring?
+    private let virtualDisplayPublisher: AnyPublisher<Bool, Never>?
+    private let virtualDisplayInitialState: @MainActor () -> Bool
     private var pendingConfirmationLegacyBundlePaths: [String] = []
     private var observedStandaloneBundlePaths: Set<String> = []
     private var cancellables: Set<AnyCancellable> = []
@@ -147,7 +149,9 @@ public final class PresenceLockManager: ObservableObject {
         standaloneTerminationProvider: (@MainActor () async -> Bool)? = nil,
         hasRunningStandaloneProvider: (@MainActor () -> Bool)? = nil,
         intervalStoreForReload: CheckIntervalStoring? = nil,
-        scheduleStoreForReload: ActiveScheduleStoring? = nil
+        scheduleStoreForReload: ActiveScheduleStoring? = nil,
+        virtualDisplayPublisher: AnyPublisher<Bool, Never>? = nil,
+        virtualDisplayInitialState: (@MainActor () -> Bool)? = nil
     ) {
         self.monitor = monitor
         self.defaults = defaults
@@ -165,6 +169,8 @@ public final class PresenceLockManager: ObservableObject {
         }
         self.intervalStoreForReload = intervalStoreForReload
         self.scheduleStoreForReload = scheduleStoreForReload
+        self.virtualDisplayPublisher = virtualDisplayPublisher
+        self.virtualDisplayInitialState = virtualDisplayInitialState ?? { VirtualDisplayManager.shared.isVirtualDisplayActive }
         self.hasCameraHardware = cameraHardwareProvider()
 
         if defaults.object(forKey: Self.featureEnabledKey) != nil {
@@ -203,15 +209,14 @@ public final class PresenceLockManager: ObservableObject {
         // Caffeinate ("Chống sleep") prevents idle sleep only and does NOT conflict with Lock Screen.
         // VirtualDisplayManager is already @MainActor, so observe synchronously with zero RunLoop hop
         // to avoid racing an in-flight camera check.
-        isVirtualDisplayActive = VirtualDisplayManager.shared.isVirtualDisplayActive
+        isVirtualDisplayActive = virtualDisplayInitialState()
         recomputeInhibitState()
 
-        VirtualDisplayManager.shared.$isVirtualDisplayActive
-            .dropFirst()
-            .sink { [weak self] active in
-                self?.updateInhibitors(virtualDisplay: active)
-            }
-            .store(in: &cancellables)
+        let pub = virtualDisplayPublisher ?? VirtualDisplayManager.shared.$isVirtualDisplayActive.dropFirst().eraseToAnyPublisher()
+        pub.sink { [weak self] active in
+            self?.updateInhibitors(virtualDisplay: active)
+        }
+        .store(in: &cancellables)
     }
 
     /// Exposed for unit testing Virtual Display inhibit behavior.

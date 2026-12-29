@@ -298,17 +298,23 @@ case "$1" in
                 [ "$live" -eq "$base" ]
             fi
         }
+        clear_test_mode() {
+            local delay testMode
+            check_key_exists Ftst || return 0
+            "$SMC" -k Ftst -w 00 >/dev/null 2>&1 || return 1
+            for delay in 0 0.10 0.20 0.25 0.30; do
+                [ "$delay" = 0 ] || /bin/sleep "$delay"
+                if testMode=$(fan_number Ftst) && [ "$testMode" -eq 0 ]; then return 0; fi
+            done
+            return 1
+        }
         auto_all() {
-            local fan=0 failed=0 testMode
+            local fan=0 failed=0
             while [ "$fan" -lt "$FNUM" ]; do
                 auto_one "$fan" || failed=1
                 fan=$((fan + 1))
             done
-            if check_key_exists Ftst; then
-                "$SMC" -k Ftst -w 00 >/dev/null 2>&1 || failed=1
-                testMode=$(fan_number Ftst) || failed=1
-                [ "${testMode:-1}" -eq 0 ] || failed=1
-            fi
+            clear_test_mode || failed=1
             [ "$failed" -eq 0 ]
         }
         set_one() {
@@ -357,11 +363,7 @@ case "$1" in
             else
                 FAILED=0
                 auto_one "$ID" || FAILED=1
-                if check_key_exists Ftst; then
-                    "$SMC" -k Ftst -w 00 >/dev/null 2>&1 || FAILED=1
-                    TEST_MODE=$(fan_number Ftst) || FAILED=1
-                    [ "${TEST_MODE:-1}" -eq 0 ] || FAILED=1
-                fi
+                clear_test_mode || FAILED=1
                 [ "$FAILED" -eq 0 ] || { echo "ERROR: automatic control not confirmed"; exit 4; }
             fi
             echo "FAN_AUTO_OK"

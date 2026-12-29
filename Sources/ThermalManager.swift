@@ -377,8 +377,8 @@ private final class SMCTempReader {
                 }
                 if raw >= 10.0 && raw < 120.0 {
                     sample = raw
-                } else if raw >= 120.0 && raw < 200.0 && (k.group == .cpu || k.group == .gpu) {
-                    // Real over-temperature reading must fail-closed rather than be treated as a glitch.
+                } else if raw >= 120.0 && raw < 200.0 && (k.group == .cpu || k.group == .gpu || k.group == .hotspot) {
+                    // Any safety-contributing sensor reading >= 120°C must fail-closed rather than be treated as a glitch.
                     hasOverTempReading = true
                 }
             }

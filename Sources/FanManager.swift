@@ -44,6 +44,14 @@ public final class FanManager: ObservableObject {
     }
     var isPolling: Bool { pollTimer != nil }
 
+    private enum PreBoostState: Equatable {
+        case system
+        case medium
+        case high
+        case manual(Double)
+        case curve
+    }
+
     private let core: FanControlCore
     private let defaults: UserDefaults
     private let persistPreferences: Bool
@@ -51,6 +59,8 @@ public final class FanManager: ObservableObject {
     private var channels: [FanChannel] = []
     private var activeTargetSpec: FanTargetSpec?
     private var appliedTargets: [Int: Int] = [:]
+    private var preBoostState: PreBoostState?
+    private var boostBaseFloorPerChannel: [Int: Int] = [:]
     private var pendingDesiredMode: Mode?
     private var thermalBoostUserSuppressedUntilCool = false
     private var thermalBoostWriteBackoffUntil: TimeInterval = 0
@@ -119,6 +129,8 @@ public final class FanManager: ObservableObject {
         if userInitiated && (mode == .thermalBoost || pendingDesiredMode == .thermalBoost) {
             thermalBoostUserSuppressedUntilCool = true
         }
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
         cancelPending()
         lastAppliedCurvePercent = nil
         activeTargetSpec = nil
@@ -138,14 +150,20 @@ public final class FanManager: ObservableObject {
     }
 
     public func selectMedium() {
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
         lastAppliedCurvePercent = nil
         request(target: .proportional(0.5), displayRPM: mediumRPM, mode: .medium)
     }
     public func selectHigh() {
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
         lastAppliedCurvePercent = nil
         request(target: .proportional(0.8), displayRPM: highRPM, mode: .high)
     }
     public func setManual(rpm: Double) {
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
         lastAppliedCurvePercent = nil
         let ratio = maxRPM > 0 ? rpm / maxRPM : 0
         request(target: .proportional(ratio), displayRPM: rpm, mode: .manual, delay: 0.35)
@@ -161,8 +179,10 @@ public final class FanManager: ObservableObject {
         thermalBoostWriteBackoffUntil = 0
         if !enabled {
             if mode == .thermalBoost || pendingDesiredMode == .thermalBoost {
-                selectSystemInternal(userInitiated: false)
+                restorePreBoostState()
             } else {
+                preBoostState = nil
+                boostBaseFloorPerChannel = [:]
                 syncPolling()
             }
         } else {
@@ -201,6 +221,7 @@ public final class FanManager: ObservableObject {
         saveThermalBoostIfNeeded()
         thermalBoostUserSuppressedUntilCool = false
         thermalBoostWriteBackoffUntil = 0
+        boostBaseFloorPerChannel = [:]
         if isHelperReady && fanCount > 0 {
             poll()
         }
@@ -211,6 +232,7 @@ public final class FanManager: ObservableObject {
         saveThermalBoostIfNeeded()
         thermalBoostUserSuppressedUntilCool = false
         thermalBoostWriteBackoffUntil = 0
+        boostBaseFloorPerChannel = [:]
         syncPolling()
         if isHelperReady && fanCount > 0 {
             poll()
@@ -223,22 +245,82 @@ public final class FanManager: ObservableObject {
         }
     }
 
-    private func resolvedAppliedTargets(for list: [FanChannel]) -> [Int]? {
-        guard !list.isEmpty, list.allSatisfy(\.hasValidRange) else { return nil }
-        return list.map { ch in
-            if let written = appliedTargets[ch.id] { return written }
-            if let hwTarget = ch.target, hwTarget.isFinite {
-                return Int(min(max(hwTarget.rounded(), ch.minimum), ch.maximum))
-            }
-            return Int(min(max(targetRPM.rounded(), ch.minimum), ch.maximum))
+    private func capturePreBoostStateIfNeeded() {
+        guard preBoostState == nil else { return }
+        switch mode {
+        case .system, .unknown, .thermalBoost:
+            preBoostState = .system
+        case .medium:
+            preBoostState = .medium
+        case .high:
+            preBoostState = .high
+        case .manual:
+            preBoostState = .manual(targetRPM > 0 ? targetRPM : mediumRPM)
+        case .curve:
+            preBoostState = .curve
         }
     }
 
-    private func targetsDiffer(channels list: [FanChannel], desired: [Int]) -> Bool {
+    private func restorePreBoostState() {
+        let prior = preBoostState ?? .system
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
+        switch prior {
+        case .system:
+            selectSystemInternal(userInitiated: false)
+        case .medium:
+            lastAppliedCurvePercent = nil
+            request(target: .proportional(0.5), displayRPM: mediumRPM, mode: .medium)
+        case .high:
+            lastAppliedCurvePercent = nil
+            request(target: .proportional(0.8), displayRPM: highRPM, mode: .high)
+        case .manual(let rpm):
+            lastAppliedCurvePercent = nil
+            let ratio = maxRPM > 0 ? rpm / maxRPM : 0
+            request(target: .proportional(ratio), displayRPM: rpm, mode: .manual)
+        case .curve:
+            let hadOverride = (isBusy && pendingDesiredMode != nil && pendingDesiredMode != .system) || mode != .system
+            cancelPending()
+            isCurveEditorExpanded = true
+            errorMessage = nil
+            syncPolling()
+            evaluateCurveNow(forceApply: true, restoreOnFailure: hadOverride)
+        }
+    }
+
+    private func boostStartFloor(for list: [FanChannel], currentTargets: [Int]? = nil) -> [Int: Int] {
+        var floor: [Int: Int] = [:]
+        for (idx, ch) in list.enumerated() {
+            var minForChannel = 0
+            if let actual = ch.actual, actual.isFinite {
+                minForChannel = max(minForChannel, Int(min(actual, ch.maximum).rounded()))
+            }
+            if let currentTargets, idx < currentTargets.count {
+                minForChannel = max(minForChannel, currentTargets[idx])
+            }
+            if minForChannel > 0 {
+                floor[ch.id] = minForChannel
+            }
+        }
+        return floor
+    }
+
+    private func liveTargetsDiffer(channels list: [FanChannel], desired: [Int]) -> Bool {
         guard list.count == desired.count else { return true }
         for (ch, want) in zip(list, desired) {
-            guard let applied = appliedTargets[ch.id] else { return true }
-            if abs(applied - want) > 5 { return true }
+            guard let hwTarget = ch.target, hwTarget.isFinite else { return true }
+            if abs(Int(hwTarget.rounded()) - want) > 5 { return true }
+            if let applied = appliedTargets[ch.id], abs(applied - want) > 5 { return true }
+        }
+        return false
+    }
+
+    private func hasAppliedTargetDrift(channels list: [FanChannel]) -> Bool {
+        for ch in list {
+            guard let hwTarget = ch.target, hwTarget.isFinite else { return true }
+            if let applied = appliedTargets[ch.id], abs(Int(hwTarget.rounded()) - applied) > 5 {
+                return true
+            }
         }
         return false
     }
@@ -251,11 +333,19 @@ public final class FanManager: ObservableObject {
             return
         }
         guard mode != .unknown else { errorMessage = unconfirmedMessage; return }
+        // Never cancel an in-flight emergency safety restoration (#366).
+        guard !(safetyTripped && isBusy) else {
+            errorMessage = safetyBlockedMessage()
+            return
+        }
+        let hadInFlightOverride = (isBusy && pendingDesiredMode != nil && pendingDesiredMode != .system) || mode != .system
+        preBoostState = nil
+        boostBaseFloorPerChannel = [:]
         cancelPending()
         isCurveEditorExpanded = true
         errorMessage = nil
         syncPolling()
-        evaluateCurveNow(forceApply: true)
+        evaluateCurveNow(forceApply: true, restoreOnFailure: hadInFlightOverride)
     }
 
     public func updateCurveNode(id: UUID, tempC: Double? = nil, speedPercent: Double? = nil) {
@@ -283,7 +373,7 @@ public final class FanManager: ObservableObject {
         }
     }
 
-    private func evaluateCurveNow(forceApply: Bool = false) {
+    private func evaluateCurveNow(forceApply: Bool = false, restoreOnFailure: Bool = false) {
         guard !isBusy, !isSleeping, !shuttingDown, isAvailable else { return }
         let core = self.core, source = self.curveProfile.source, profile = self.curveProfile
         let captured = token
@@ -293,30 +383,32 @@ public final class FanManager: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, core.isCurrent(captured), !self.shuttingDown else { return }
                 let now = ProcessInfo.processInfo.systemUptime
-                let activeList = (liveChannels.count == self.channels.count && liveChannels.allSatisfy(\.hasValidRange))
-                    ? liveChannels : self.channels
-                guard let sample, sample.isFresh(at: now),
+                // Fail closed on invalid/empty live channel telemetry — never fall back to stale snapshot (#365, #372).
+                guard liveChannels.count == self.channels.count,
+                      liveChannels.allSatisfy(\.hasValidRange),
+                      let sample, sample.isFresh(at: now),
                       let sourceTemp = sample.temperature(for: source) else {
                     self.safetyTripped = true
                     self.safetyTripCause = .missingSensor
-                    if self.mode != .system { self.selectSystemInternal(userInitiated: false) }
+                    if restoreOnFailure || self.mode != .system { self.selectSystemInternal(userInitiated: false) }
                     self.errorMessage = tr("Không đọc được cảm biến nhiệt độ: đang trả quạt về Hệ thống.",
                                            "Temperature sensors unavailable: restoring automatic control.")
                     return
                 }
                 let desiredPct = profile.targetPercent(forTempC: sourceTemp)
                 let spec = FanTargetSpec.proportional(desiredPct / 100.0)
-                guard let targets = spec.resolveTargets(for: activeList, peakTempC: sample.peak) else {
+                guard let targets = spec.resolveTargets(for: liveChannels, peakTempC: sample.peak) else {
                     self.safetyTripped = true
                     self.safetyTripCause = .missingSensor
-                    if self.mode != .system { self.selectSystemInternal(userInitiated: false) }
+                    if restoreOnFailure || self.mode != .system { self.selectSystemInternal(userInitiated: false) }
                     return
                 }
                 let verdict = FanControlCore.evaluateThermalSafety(
                     sample: sample,
                     targets: targets,
-                    channels: activeList,
-                    now: now
+                    channels: liveChannels,
+                    now: now,
+                    isNewOverride: true
                 )
                 switch verdict {
                 case .safe:
@@ -326,6 +418,11 @@ public final class FanManager: ObservableObject {
                         desiredPercent: desiredPct
                     )
                     guard shouldApply else { return }
+                    if self.safetyTripped && !spec.isHighCooling(for: liveChannels, peakTempC: sample.peak, forceHighCoolingFloor: true) {
+                        if restoreOnFailure || self.mode != .system { self.selectSystemInternal(userInitiated: false) }
+                        self.errorMessage = self.safetyBlockedMessage()
+                        return
+                    }
                     self.request(
                         target: spec,
                         displayRPM: self.rpm(forPercent: desiredPct),
@@ -336,13 +433,13 @@ public final class FanManager: ObservableObject {
                 case .missingSensor:
                     self.safetyTripped = true
                     self.safetyTripCause = .missingSensor
-                    if self.mode != .system { self.selectSystemInternal(userInitiated: false) }
+                    if restoreOnFailure || self.mode != .system { self.selectSystemInternal(userInitiated: false) }
                     self.errorMessage = tr("Không đọc được cảm biến nhiệt độ: đang trả quạt về Hệ thống.",
                                            "Temperature sensors unavailable: restoring automatic control.")
                 case let .unsafeTemperature(peak, limit):
                     self.safetyTripped = true
                     self.safetyTripCause = .overheating
-                    if self.mode != .system { self.selectSystemInternal(userInitiated: false) }
+                    if restoreOnFailure || self.mode != .system { self.selectSystemInternal(userInitiated: false) }
                     self.errorMessage = tr("Nhiệt độ đỉnh \(Int(peak.rounded()))°C vượt ngưỡng an toàn (\(Int(limit))°C): đang trả quạt về Hệ thống.",
                                            "Peak temperature \(Int(peak.rounded()))°C exceeded safety limit (\(Int(limit))°C): restoring automatic control.")
                 }
@@ -383,7 +480,8 @@ public final class FanManager: ObservableObject {
             return
         }
         guard mode != .unknown else { errorMessage = unconfirmedMessage; return }
-        if safetyTripped && !target.isHighCooling(for: channels, peakTempC: knownPeakTempC) {
+        let requireHighCoolingLatch = safetyTripped
+        if requireHighCoolingLatch && !target.isHighCooling(for: channels, peakTempC: knownPeakTempC, forceHighCoolingFloor: true) {
             errorMessage = safetyBlockedMessage()
             return
         }
@@ -397,7 +495,12 @@ public final class FanManager: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard core.isCurrent(captured) else { return }
             self?.queue.async { [weak self] in
-                let result = core.apply(target: target, channels: snapshot, token: captured)
+                let result = core.apply(
+                    target: target,
+                    channels: snapshot,
+                    token: captured,
+                    requireHighCoolingLatch: requireHighCoolingLatch
+                )
                 DispatchQueue.main.async {
                     guard let self, core.isCurrent(captured) else { return }
                     self.pendingApply = nil
@@ -417,29 +520,47 @@ public final class FanManager: ObservableObject {
                         } else if desired != .curve {
                             self.lastAppliedCurvePercent = nil
                         }
-                        self.targetRPM = min(max(displayRPM.rounded(), self.minRPM), self.maxRPM)
+                        // Publish effective target from the verified hardware map (#383).
+                        let verifiedRPM: Double
+                        if let firstID = self.channels.first?.id, let verified = targets[firstID] {
+                            verifiedRPM = Double(verified)
+                        } else if let anyVerified = targets.values.first {
+                            verifiedRPM = Double(anyVerified)
+                        } else {
+                            verifiedRPM = displayRPM.rounded()
+                        }
+                        self.targetRPM = min(max(verifiedRPM, self.minRPM), self.maxRPM)
                     case let .restoredAfterFailure(fan, reason):
                         self.mode = .system; self.activeTargetSpec = nil; self.appliedTargets = [:]; self.targetRPM = 0
+                        self.preBoostState = nil; self.boostBaseFloorPerChannel = [:]
                         if desired == .thermalBoost {
                             self.thermalBoostWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
                         }
                         self.errorMessage = self.failureMessage(fan: fan, reason: reason)
                     case .missingSensor:
                         self.mode = .system; self.activeTargetSpec = nil; self.appliedTargets = [:]; self.targetRPM = 0
+                        self.preBoostState = nil; self.boostBaseFloorPerChannel = [:]
                         self.safetyTripped = true
                         self.safetyTripCause = .missingSensor
                         self.errorMessage = tr("Không đọc được cảm biến nhiệt độ. Đã trả quạt về Hệ thống.",
                                                "Temperature sensors unavailable. Automatic control restored.")
                     case .unsafeTemperature:
                         self.mode = .system; self.activeTargetSpec = nil; self.appliedTargets = [:]; self.targetRPM = 0
+                        self.preBoostState = nil; self.boostBaseFloorPerChannel = [:]
                         self.safetyTripped = true
                         self.safetyTripCause = .overheating
                         self.errorMessage = tr("Nhiệt độ quá cao cho mức quạt đã chọn. Đã trả quạt về Hệ thống.",
                                                "Temperature is too high for the selected fan speed. Automatic control restored.")
                     case .unconfirmed, .missingSensorUnconfirmed, .unsafeTemperatureUnconfirmed:
                         self.mode = .unknown; self.activeTargetSpec = nil; self.appliedTargets = [:]; self.targetRPM = 0
-                        self.safetyTripped = true
-                        self.safetyTripCause = (result == .missingSensorUnconfirmed) ? .missingSensor : .overheating
+                        self.preBoostState = nil; self.boostBaseFloorPerChannel = [:]
+                        if result == .missingSensorUnconfirmed {
+                            self.safetyTripped = true
+                            self.safetyTripCause = .missingSensor
+                        } else if result == .unsafeTemperatureUnconfirmed {
+                            self.safetyTripped = true
+                            self.safetyTripCause = .overheating
+                        }
                         self.unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
                         if desired == .thermalBoost {
                             self.thermalBoostWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
@@ -499,12 +620,26 @@ public final class FanManager: ObservableObject {
         let captured = token, core = self.core
         queue.async { [weak self] in
             let list = core.hardware.channels()
-            let version = list.isEmpty ? 0 : core.hardware.helperVersion()
-            let confirmed = restore && !list.isEmpty ? core.restore(fans: list.map(\.id)) : nil
+            let version: Int? = list.isEmpty ? nil : core.hardware.helperVersion()
+            let confirmed: Bool?
+            if restore && !list.isEmpty {
+                let helperOK = (version ?? 0) >= PrivilegedHelper.requiredFanVersion
+                if !helperOK && core.hardware.autoIsConfirmed(fans: list.map(\.id)) {
+                    // Fresh install without helper yet while fans are already confirmed automatic (#379).
+                    confirmed = true
+                } else {
+                    confirmed = core.restore(fans: list.map(\.id))
+                }
+            } else {
+                confirmed = nil
+            }
             DispatchQueue.main.async {
                 guard let self, core.isCurrent(captured) else { return }
                 self.publish(list)
-                self.isHelperReady = version >= PrivilegedHelper.requiredFanVersion
+                // Preserve existing helper readiness across transient empty channel polls (#378).
+                if let version {
+                    self.isHelperReady = version >= PrivilegedHelper.requiredFanVersion
+                }
                 if let confirmed { self.finishRestore(confirmed) }
                 self.syncPolling()
             }
@@ -523,7 +658,7 @@ public final class FanManager: ObservableObject {
     public func setPopoverVisible(_ visible: Bool) {
         isPopoverVisible = visible
         if visible {
-            if fanCount == 0 { refreshHardware(restore: true) }
+            if fanCount == 0 || !isHelperReady { refreshHardware(restore: fanCount == 0) }
             else { poll() }
         }
         syncPolling()
@@ -555,8 +690,14 @@ public final class FanManager: ObservableObject {
                 self.publish(list)
                 if needsSafety {
                     let now = ProcessInfo.processInfo.systemUptime
-                    let validTelemetry = !list.isEmpty && list.allSatisfy { $0.hasValidRange && $0.actual != nil && $0.manual != nil }
+                    let validTelemetry = !list.isEmpty && list.allSatisfy { $0.hasValidRange && ($0.actual?.isFinite == true) && $0.manual != nil }
                     let freshSample: FanThermalSample? = (sample?.isFresh(at: now) == true) ? sample : nil
+
+                    // Clear user boost suppression on ANY fresh sample <= releaseTempC in ALL modes (#364, #376).
+                    if let freshSample, self.thermalBoostUserSuppressedUntilCool,
+                       freshSample.peak <= self.thermalBoostConfig.releaseTempC {
+                        self.thermalBoostUserSuppressedUntilCool = false
+                    }
 
                     if self.mode == .unknown {
                         // Retry unconfirmed emergency restoration with bounded backoff so fans never stay stuck.
@@ -577,9 +718,6 @@ public final class FanManager: ObservableObject {
                                 self.safetyTripCause = nil
                                 self.errorMessage = nil
                             }
-                            if self.thermalBoostUserSuppressedUntilCool && freshSample.peak <= self.thermalBoostConfig.releaseTempC {
-                                self.thermalBoostUserSuppressedUntilCool = false
-                            }
                             if self.thermalBoostConfig.isEnabled
                                 && self.isHelperReady
                                 && validTelemetry
@@ -587,19 +725,38 @@ public final class FanManager: ObservableObject {
                                 && now >= self.thermalBoostWriteBackoffUntil
                                 && freshSample.peak > self.thermalBoostConfig.triggerTempC
                                 && freshSample.peak < FanControlCore.highSpeedMaxSafeTempC {
-                                let spec = FanTargetSpec.absoluteRPM(self.thermalBoostConfig.targetRPM, floorHighCoolingWhenHot: true)
-                                self.request(
-                                    target: spec,
-                                    displayRPM: self.thermalBoostConfig.targetRPM,
-                                    mode: .thermalBoost,
-                                    knownPeakTempC: freshSample.peak
-                                )
+                                let rawSpec = FanTargetSpec.absoluteRPM(self.thermalBoostConfig.targetRPM, floorHighCoolingWhenHot: true)
+                                if let rawTargets = rawSpec.resolveTargets(
+                                    for: list,
+                                    peakTempC: freshSample.peak,
+                                    forceHighCoolingFloor: self.safetyTripped
+                                ),
+                                   zip(list, rawTargets).contains(where: { ch, want in
+                                       Double(want) > min(ch.actual ?? 0, ch.maximum) + 50
+                                   }) {
+                                    // Preserve live per-channel actual RPM on entry so Auto-Boost NEVER slows an already-faster fan (#377).
+                                    let entryFloor = self.boostStartFloor(for: list)
+                                    self.preBoostState = .system
+                                    self.boostBaseFloorPerChannel = entryFloor
+                                    let spec = FanTargetSpec.absoluteRPM(
+                                        self.thermalBoostConfig.targetRPM,
+                                        floorHighCoolingWhenHot: true,
+                                        preserveMinimumPerChannel: entryFloor
+                                    )
+                                    self.request(
+                                        target: spec,
+                                        displayRPM: self.thermalBoostConfig.targetRPM,
+                                        mode: .thermalBoost,
+                                        knownPeakTempC: freshSample.peak
+                                    )
+                                }
                             }
                         }
                     } else {
                         // Active override mode (.medium, .high, .manual, .curve, .thermalBoost)
-                        // Check validTelemetry FIRST before any target resolution (prevents NaN -> Int trap!).
-                        guard validTelemetry, let freshSample else {
+                        // Validate live ranges, actual RPM, manual flags, AND live hardware target RPM (#337, #362, #369).
+                        let validOverrideTelemetry = validTelemetry && list.allSatisfy { $0.target?.isFinite == true }
+                        guard validOverrideTelemetry, let freshSample else {
                             self.safetyTripped = true
                             self.safetyTripCause = .missingSensor
                             self.selectSystemInternal(userInitiated: false)
@@ -611,57 +768,109 @@ public final class FanManager: ObservableObject {
 
                         self.lastBoostTempC = freshSample.peak
 
-                        // If hardware silently reverted back to automatic control, sync UI state truthfully.
-                        let stillManual = list.allSatisfy { $0.manual == true }
-                        if !stillManual {
-                            self.mode = .system
-                            self.activeTargetSpec = nil
-                            self.appliedTargets = [:]
-                            self.targetRPM = 0
-                            self.lastAppliedCurvePercent = nil
+                        // Check hardware manual state: on partial reversion, restore ALL fans instead of abandoning the rest (#362, #368).
+                        let allManual = list.allSatisfy { $0.manual == true }
+                        if !allManual {
+                            if list.contains(where: { $0.manual == true }) {
+                                self.selectSystemInternal(userInitiated: false)
+                            } else {
+                                self.mode = .system
+                                self.preBoostState = nil
+                                self.boostBaseFloorPerChannel = [:]
+                                self.activeTargetSpec = nil
+                                self.appliedTargets = [:]
+                                self.targetRPM = 0
+                                self.lastAppliedCurvePercent = nil
+                            }
                             self.syncPolling()
                             return
                         }
+
+                        let liveTargets = list.map { Int($0.target!.rounded()) }
 
                         // Curve mode: evaluate NEW curve target for the fresh temperature BEFORE rejecting old speed.
                         if self.mode == .curve, let srcTemp = freshSample.temperature(for: self.curveProfile.source) {
                             self.lastCurveTempC = srcTemp
                             let desiredPct = self.curveProfile.targetPercent(forTempC: srcTemp)
                             let nextSpec = FanTargetSpec.proportional(desiredPct / 100.0)
-                            if let nextTargets = nextSpec.resolveTargets(for: list, peakTempC: freshSample.peak),
-                               FanControlCore.evaluateThermalSafety(sample: freshSample, targets: nextTargets, channels: list, now: now) == .safe {
-                                // Check if Auto-Boost wants even faster cooling than the curve above triggerTempC
+                            if let nextTargets = nextSpec.resolveTargets(for: list, peakTempC: freshSample.peak) {
+                                // Check if Auto-Boost wants even faster cooling than the curve above triggerTempC.
                                 if self.shouldEscalateToThermalBoost(list: list, peak: freshSample.peak, currentTargets: nextTargets, now: now) {
-                                    let boostSpec = FanTargetSpec.absoluteRPM(self.thermalBoostConfig.targetRPM, floorHighCoolingWhenHot: true)
+                                    self.capturePreBoostStateIfNeeded()
+                                    let entryFloor = self.boostStartFloor(for: list, currentTargets: nextTargets)
+                                    self.boostBaseFloorPerChannel = entryFloor
+                                    let boostSpec = FanTargetSpec.absoluteRPM(
+                                        self.thermalBoostConfig.targetRPM,
+                                        floorHighCoolingWhenHot: true,
+                                        preserveMinimumPerChannel: entryFloor
+                                    )
                                     self.request(target: boostSpec, displayRPM: self.thermalBoostConfig.targetRPM, mode: .thermalBoost, knownPeakTempC: freshSample.peak)
                                     self.syncPolling()
                                     return
                                 }
-                                if FanCurveProfile.shouldApplyNewTarget(currentPercent: self.lastAppliedCurvePercent, desiredPercent: desiredPct) {
-                                    self.request(
-                                        target: nextSpec,
-                                        displayRPM: self.rpm(forPercent: desiredPct),
-                                        mode: .curve,
-                                        pendingCurvePercent: desiredPct,
-                                        knownPeakTempC: freshSample.peak
-                                    )
+
+                                let liveSafety = FanControlCore.evaluateThermalSafety(
+                                    sample: freshSample,
+                                    targets: liveTargets,
+                                    channels: list,
+                                    now: now,
+                                    isNewOverride: false
+                                )
+                                let liveMeetsHighRatio = zip(list, liveTargets).allSatisfy { ch, t in
+                                    Double(t) >= ch.maximum * FanControlCore.highCoolingRatioThreshold
                                 }
-                                self.syncPolling()
-                                return
+                                let nextMeetsHighRatio = zip(list, nextTargets).allSatisfy { ch, t in
+                                    Double(t) >= ch.maximum * FanControlCore.highCoolingRatioThreshold
+                                }
+                                let needsHotFloorStepUp = freshSample.peak >= FanControlCore.lowSpeedMaxSafeTempC
+                                    && !liveMeetsHighRatio
+                                    && nextMeetsHighRatio
+                                let shouldApply = FanCurveProfile.shouldApplyNewTarget(
+                                    currentPercent: self.lastAppliedCurvePercent,
+                                    desiredPercent: desiredPct
+                                ) || liveSafety != .safe || needsHotFloorStepUp || self.hasAppliedTargetDrift(channels: list)
+
+                                if shouldApply {
+                                    if FanControlCore.evaluateThermalSafety(
+                                        sample: freshSample,
+                                        targets: nextTargets,
+                                        channels: list,
+                                        now: now,
+                                        isNewOverride: true
+                                    ) == .safe {
+                                        self.request(
+                                            target: nextSpec,
+                                            displayRPM: self.rpm(forPercent: desiredPct),
+                                            mode: .curve,
+                                            pendingCurvePercent: desiredPct,
+                                            knownPeakTempC: freshSample.peak
+                                        )
+                                        self.syncPolling()
+                                        return
+                                    }
+                                    // If prospective target isn't safe to write, fall through to validate liveTargets below.
+                                } else if liveSafety == .safe {
+                                    self.syncPolling()
+                                    return
+                                }
                             }
                         }
 
-                        // Thermal Boost mode: ramp down when cool, or update targets when config/hot-floor changes.
+                        // Thermal Boost mode: ramp down when cool (restoring prior mode), or keep steady targets without chasing jitter (#356, #358, #361, #380).
                         if self.mode == .thermalBoost {
                             if !self.thermalBoostConfig.isEnabled || freshSample.peak <= self.thermalBoostConfig.releaseTempC {
-                                self.selectSystemInternal(userInitiated: false)
+                                self.restorePreBoostState()
                                 self.syncPolling()
                                 return
                             }
-                            let boostSpec = FanTargetSpec.absoluteRPM(self.thermalBoostConfig.targetRPM, floorHighCoolingWhenHot: true)
+                            let boostSpec = FanTargetSpec.absoluteRPM(
+                                self.thermalBoostConfig.targetRPM,
+                                floorHighCoolingWhenHot: true,
+                                preserveMinimumPerChannel: self.boostBaseFloorPerChannel
+                            )
                             if let desiredTargets = boostSpec.resolveTargets(for: list, peakTempC: freshSample.peak),
-                               FanControlCore.evaluateThermalSafety(sample: freshSample, targets: desiredTargets, channels: list, now: now) == .safe {
-                                if self.targetsDiffer(channels: list, desired: desiredTargets) {
+                               FanControlCore.evaluateThermalSafety(sample: freshSample, targets: desiredTargets, channels: list, now: now, isNewOverride: false) == .safe {
+                                if self.liveTargetsDiffer(channels: list, desired: desiredTargets) {
                                     self.request(
                                         target: boostSpec,
                                         displayRPM: self.thermalBoostConfig.targetRPM,
@@ -674,19 +883,17 @@ public final class FanManager: ObservableObject {
                             }
                         }
 
-                        // Validate thermal safety against ACTUAL applied targets (never hypothetical future ones).
-                        guard let currentApplied = self.resolvedAppliedTargets(for: list) else {
-                            self.safetyTripped = true
-                            self.safetyTripCause = .missingSensor
-                            self.selectSystemInternal(userInitiated: false)
-                            self.syncPolling()
-                            return
-                        }
-
-                        // If Auto-Boost is enabled in Medium/Manual/High and peak > triggerTempC, escalate when boost is faster.
+                        // If Auto-Boost is enabled in Medium/Manual/High and peak > triggerTempC, escalate while preserving faster channels (#377).
                         if self.mode != .thermalBoost,
-                           self.shouldEscalateToThermalBoost(list: list, peak: freshSample.peak, currentTargets: currentApplied, now: now) {
-                            let boostSpec = FanTargetSpec.absoluteRPM(self.thermalBoostConfig.targetRPM, floorHighCoolingWhenHot: true)
+                           self.shouldEscalateToThermalBoost(list: list, peak: freshSample.peak, currentTargets: liveTargets, now: now) {
+                            self.capturePreBoostStateIfNeeded()
+                            let entryFloor = self.boostStartFloor(for: list, currentTargets: liveTargets)
+                            self.boostBaseFloorPerChannel = entryFloor
+                            let boostSpec = FanTargetSpec.absoluteRPM(
+                                self.thermalBoostConfig.targetRPM,
+                                floorHighCoolingWhenHot: true,
+                                preserveMinimumPerChannel: entryFloor
+                            )
                             self.request(
                                 target: boostSpec,
                                 displayRPM: self.thermalBoostConfig.targetRPM,
@@ -697,11 +904,13 @@ public final class FanManager: ObservableObject {
                             return
                         }
 
+                        // Validate thermal safety against LIVE hardware targets (with holding semantics: isNewOverride: false, #355, #360, #362, #369, #371).
                         let verdict = FanControlCore.evaluateThermalSafety(
                             sample: freshSample,
-                            targets: currentApplied,
+                            targets: liveTargets,
                             channels: list,
-                            now: now
+                            now: now,
+                            isNewOverride: false
                         )
                         if case let .unsafeTemperature(peak, limit) = verdict {
                             self.safetyTripped = true
@@ -709,6 +918,15 @@ public final class FanManager: ObservableObject {
                             self.selectSystemInternal(userInitiated: false)
                             self.errorMessage = tr("Nhiệt độ đỉnh \(Int(peak.rounded()))°C vượt ngưỡng an toàn (\(Int(limit))°C): đang trả quạt về Hệ thống.",
                                                    "Peak temperature \(Int(peak.rounded()))°C exceeded safety limit (\(Int(limit))°C): restoring automatic control.")
+                        } else if verdict == .missingSensor {
+                            self.safetyTripped = true
+                            self.safetyTripCause = .missingSensor
+                            self.selectSystemInternal(userInitiated: false)
+                            self.errorMessage = tr("Mất dữ liệu cảm biến nhiệt độ hoặc quạt: đang trả quạt về Hệ thống.",
+                                                   "Missing temperature or fan sensor data: restoring automatic control.")
+                        } else if self.mode != .thermalBoost && self.hasAppliedTargetDrift(channels: list) {
+                            // External controller mutated manual F*Tg behind our back -> hand control cleanly back to System (#362, #369).
+                            self.selectSystemInternal(userInitiated: false)
                         } else if freshSample.peak < FanControlCore.recoveryTempC && self.safetyTripped {
                             self.safetyTripped = false
                             self.safetyTripCause = nil

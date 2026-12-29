@@ -391,11 +391,14 @@ struct PresenceLockIntegrationTests {
             inputIdleProvider: MockIdleProvider(),
             calendar: utc
         )
+        let virtualDisplaySubject = PassthroughSubject<Bool, Never>()
         let manager = PresenceLockManager(
             monitor: monitor,
             defaults: defaults,
             observeHyperMacManagers: true,
-            cameraHardwareProvider: { true }
+            cameraHardwareProvider: { true },
+            virtualDisplayPublisher: virtualDisplaySubject.eraseToAnyPublisher(),
+            virtualDisplayInitialState: { false }
         )
         defer { manager.stopSync() }
 
@@ -414,7 +417,8 @@ struct PresenceLockIntegrationTests {
         #expect(manager.isInhibitedByHyperMac == false)
         #expect(manager.snapshot.state == .monitoring)
 
-        // 3. Virtual Display turning ON while a camera absence check is in flight cancels lock synchronously
+        // 3. Virtual Display turning ON via Combine publisher while a camera absence check is in flight
+        //    MUST cancel lock SYNCHRONOUSLY before any Task.yield() / RunLoop turn (#385)
         defer { slowCheck.resolveAbsent() }
         scheduler.fireLatest()
         for _ in 0..<40 {
@@ -422,19 +426,20 @@ struct PresenceLockIntegrationTests {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         #expect(slowCheck.isInFlight == true)
-        manager.updateInhibitors(virtualDisplay: true)
+        virtualDisplaySubject.send(true)
+        // Synchronous assertions BEFORE yielding: proves no .receive(on: RunLoop.main) delay!
         #expect(manager.isInhibitedByHyperMac == true)
         #expect(manager.snapshot.state == .pausedByUser)
         slowCheck.resolveAbsent()
         for _ in 0..<6 { await Task.yield() }
         #expect(dryLocker.lockTriggerCount == 0)
 
-        // 4. Virtual Display turning OFF while Caffeinate stays ON resumes monitoring immediately
-        manager.updateInhibitors(virtualDisplay: false)
-        for _ in 0..<6 { await Task.yield() }
-        #expect(CaffeinateManager.shared.isActive == true)
+        // 4. Virtual Display turning OFF via Combine publisher while Caffeinate stays ON resumes monitoring
+        virtualDisplaySubject.send(false)
         #expect(manager.isInhibitedByHyperMac == false)
         #expect(manager.inhibitReason == nil)
+        for _ in 0..<6 { await Task.yield() }
+        #expect(CaffeinateManager.shared.isActive == true)
         #expect(manager.snapshot.state == .monitoring)
     }
 

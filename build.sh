@@ -257,9 +257,17 @@ fi
 codesign --verify --deep --strict "${APP_DIR}"
 if [ "${HYPERMAC_ALLOW_ADHOC_INSTALL:-0}" != "1" ]; then
     APP_SIG="$(codesign -dv --verbose=4 "${APP_DIR}" 2>&1 || true)"
-    if [ "$SIGNED_WITH_IDENTITY" != "true" ] || ! grep -qF "Authority=${SIGN_IDENTITY}" <<< "$APP_SIG"; then
+    if [ "$SIGNED_WITH_IDENTITY" != "true" ] || ! grep -qE "^Authority=${SIGN_IDENTITY}$" <<< "$APP_SIG"; then
         echo "❌ Bản build mới chưa được ký bằng '${SIGN_IDENTITY}' — hủy cài đặt để không làm mất quyền TCC. (Đặt HYPERMAC_ALLOW_ADHOC_INSTALL=1 để ghi đè)." >&2
         exit 1
+    fi
+    if [ -e /Applications/HyperMac.app ] && [ "${HYPERMAC_ALLOW_CERT_CHANGE:-0}" != "1" ]; then
+        OLD_DR="$(codesign -d -r- /Applications/HyperMac.app 2>/dev/null | grep -E '^designated =>' || true)"
+        NEW_DR="$(codesign -d -r- "${APP_DIR}" 2>/dev/null | grep -E '^designated =>' || true)"
+        if grep -q "certificate root = H\"" <<< "$OLD_DR" && [ "$OLD_DR" != "$NEW_DR" ]; then
+            echo "❌ Chứng chỉ ký mới thay đổi Designated Requirement so với /Applications/HyperMac.app hiện tại — hủy để tránh mất quyền TCC. (Đặt HYPERMAC_ALLOW_CERT_CHANGE=1 để ghi đè)." >&2
+            exit 1
+        fi
     fi
 fi
 
