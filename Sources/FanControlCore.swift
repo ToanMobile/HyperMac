@@ -183,6 +183,10 @@ final class FanControlCore: @unchecked Sendable {
         if sample.peak < lowSpeedMaxSafeTempC {
             return .safe
         }
+        // Hot manual replacement requires readable live ch.target so an unreadable F*Tg cannot bypass anti-ratchet (#450).
+        if isWriteCheck && channels.contains(where: { $0.manual == true && ($0.target?.isFinite != true) }) {
+            return .missingSensor
+        }
         let allSafeCooling = zip(channels, targets).allSatisfy { ch, target in
             let clampedActual = min(ch.maximum, ch.actual!)
             let highFloor = Int((ch.maximum * 0.80).rounded()) - 5
@@ -190,8 +194,10 @@ final class FanControlCore: @unchecked Sendable {
             guard target >= midFloor else { return false }
             if ch.manual == true {
                 if isWriteCheck {
-                    let currentFloor = min(ch.maximum, max(clampedActual, (ch.target?.isFinite == true ? ch.target! : 0)))
-                    return Double(target) >= currentFloor - 5
+                    guard let hwTarget = ch.target, hwTarget.isFinite else { return false }
+                    let targetFloor = min(ch.maximum, hwTarget)
+                    // Anti-ratchet (-5 RPM) against verified setpoint; -200 RPM jitter allowance against tachometer (#437, #447).
+                    return Double(target) >= targetFloor - 5 && Double(target) >= clampedActual - 200
                 }
                 return Double(target) >= clampedActual - 200
             } else {
@@ -221,16 +227,18 @@ final class FanControlCore: @unchecked Sendable {
         ratio: Double,
         channels: [FanChannel],
         token: UInt64,
-        rollbackIDs: [Int]? = nil
+        rollbackIDs: [Int]? = nil,
+        floorToLiveActual: Bool = false
     ) -> FanOperationResult {
-        apply(target: .proportional(ratio), channels: channels, token: token, rollbackIDs: rollbackIDs)
+        apply(target: .proportional(ratio), channels: channels, token: token, rollbackIDs: rollbackIDs, floorToLiveActual: floorToLiveActual)
     }
 
     func apply(
         target: FanTargetSpec,
         channels: [FanChannel],
         token: UInt64,
-        rollbackIDs: [Int]? = nil
+        rollbackIDs: [Int]? = nil,
+        floorToLiveActual: Bool = false
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
         let ids = Array(Set((rollbackIDs ?? []) + channels.map(\.id))).sorted()
@@ -258,12 +266,13 @@ final class FanControlCore: @unchecked Sendable {
               liveInitial.allSatisfy(\.hasValidRange) else {
             return fail(verdict: .missingSensor)
         }
-        guard let targets = target.resolveTargets(for: liveInitial) else {
+        guard var targets = target.resolveTargets(for: liveInitial) else {
             return fail(verdict: .missingSensor)
         }
 
         var wroteAnyFan = false
-        for (idx, (channel, targetRPM)) in zip(liveInitial, targets).enumerated() {
+        for idx in liveInitial.indices {
+            let channel = liveInitial[idx]
             guard isCurrent(token) else {
                 if wroteAnyFan { _ = restore(fans: ids) }
                 return .superseded
@@ -275,6 +284,18 @@ final class FanControlCore: @unchecked Sendable {
                   Set(stepChannels.map(\.id)) == Set(liveInitial.map(\.id)),
                   stepChannels.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
+            }
+            // For System-originated Auto-Boost, re-floor remaining channels to live actual right before writing (#436, #444).
+            if floorToLiveActual {
+                for rem in idx..<stepChannels.count {
+                    let ch = stepChannels[rem]
+                    if let ac = ch.actual, ac.isFinite {
+                        let floored = Int(min(max(ac.rounded(), ch.minimum), ch.maximum))
+                        if floored > targets[rem] {
+                            targets[rem] = floored
+                        }
+                    }
+                }
             }
             if idx > 0 {
                 let writtenVerdict = Self.evaluateThermalSafety(
@@ -292,8 +313,13 @@ final class FanControlCore: @unchecked Sendable {
                 isWriteCheck: true
             )
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }
+            // Recheck cancellation token immediately before issuing privileged helper write (#454).
+            guard isCurrent(token) else {
+                if wroteAnyFan { _ = restore(fans: ids) }
+                return .superseded
+            }
             wroteAnyFan = true
-            if case let .failure(reason) = hardware.setRPM(targetRPM, fan: channel.id) {
+            if case let .failure(reason) = hardware.setRPM(targets[idx], fan: channel.id) {
                 return fail(fan: channel.id, reason: reason)
             }
         }

@@ -325,7 +325,10 @@ struct FanControlCardView: View {
                     .minimumScaleFactor(0.8)
                 Spacer()
                 if fan.targetRPM > 0 || fan.isDragging {
-                    Text("\(Self.fmt(fan.rpm(forPercent: fan.sliderPercent))) RPM (\(Int(fan.sliderPercent.rounded()))%)")
+                    let displayRPM = (!fan.isDragging && fan.mode != .system && fan.targetRPM > 0)
+                        ? fan.targetRPM
+                        : fan.rpm(forPercent: fan.sliderPercent)
+                    Text("\(Self.fmt(displayRPM)) RPM (\(Int(fan.sliderPercent.rounded()))%)")
                         .font(.system(size: FS.label, weight: .bold, design: .rounded))
                         .monospacedDigit()
                 }

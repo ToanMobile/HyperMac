@@ -469,19 +469,23 @@ final class FanSafetyTemperatureReader {
                 cpuPeak: cpuPeak,
                 hotspot: hotspot
             )
-        case .overTemperature, .quorumFailed:
+        case .overTemperature:
+            // Preserve explicit over-temperature (>= 120°C) as a fresh overheating sample rather than missing sensor (#455).
+            return FanThermalSample(peak: 120.0, timestamp: now, cpuAverage: 120.0, cpuPeak: 120.0, hotspot: 120.0)
+        case .quorumFailed:
             return nil
         case let .noSensors(hotspotPeak):
             let (cpu, peak, gpu, _, _, hot, sensors) = hid.readTemperatures()
             guard cpu > 0, peak > 0 else { return nil }
-            let sensorPeak = sensors.filter { $0.category == "CPU" || $0.category == "GPU" }.map(\.temp).max() ?? 0
+            // Include ALL individual HID sensors (CPU, GPU, and Board/hotspot) so an over-temp hotspot is never averaged away (#451).
+            let sensorPeak = sensors.map(\.temp).max() ?? 0
             let overall = max(peak, gpu, hot, sensorPeak, hotspotPeak ?? 0)
             return FanThermalSample(
                 peak: overall,
                 timestamp: now,
                 cpuAverage: cpu,
                 cpuPeak: peak,
-                hotspot: max(hot, gpu, peak, hotspotPeak ?? 0)
+                hotspot: max(hot, gpu, peak, sensorPeak, hotspotPeak ?? 0)
             )
         }
     }

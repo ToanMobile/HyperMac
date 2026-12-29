@@ -15,6 +15,7 @@ private final class MockFans: FanHardware, @unchecked Sendable {
     var cpuAverage: Double? = nil
     var age = 0.0
     var onSet: (@Sendable (Int) -> Void)?
+    var onRestore: (@Sendable (Int) -> Void)?
     var onTemperature: (@Sendable () -> Void)?
     var actualFollowsTarget = false
     private(set) var events: [String] = []
@@ -46,6 +47,7 @@ private final class MockFans: FanHardware, @unchecked Sendable {
         return .success(())
     }
     func restoreAuto(fan: Int) -> Bool {
+        onRestore?(fan)
         lock.lock(); defer { lock.unlock() }
         events.append("auto/\(fan)")
         guard failRestoreID != fan, let i = fans.firstIndex(where: { $0.id == fan }) else { return false }
@@ -564,23 +566,23 @@ struct FanControlTests {
         // 3. Lower boost RPM (5000) recovers from missing-sensor safety trip at 94°C (#357, #388)
         //    AND at 96°C publishes verified hardware hot-floor target RPM (6261) instead of requested 5000 (#383)
         m4Mgr.setThermalBoostTargetRPM(5000)
-        try await wait { !m4Mgr.isBusy }
+        try await wait { !m4Mgr.isBusy && !m4Mgr.isPollInFlight }
         m4.noTemperature = true
         m4Mgr.poll()
-        try await wait { m4Mgr.mode == .system && m4Mgr.safetyTripped && m4Mgr.safetyTripCause == .missingSensor }
+        try await wait { m4Mgr.mode == .system && m4Mgr.safetyTripped && m4Mgr.safetyTripCause == .missingSensor && !m4Mgr.isPollInFlight }
         m4.noTemperature = false
         m4.peak = 94
         m4.changeTelemetry(actual: 4500)
         m4Mgr.poll()
-        try await wait { m4Mgr.mode == .thermalBoost && !m4Mgr.isBusy }
+        try await wait { m4Mgr.mode == .thermalBoost && !m4Mgr.isBusy && !m4Mgr.isPollInFlight }
         #expect(!m4Mgr.safetyTripped)
         #expect(m4Mgr.targetRPM == 5000)
         m4.peak = 96
         m4Mgr.poll()
-        try await wait { !m4Mgr.isBusy && m4Mgr.targetRPM == 6261 }
+        try await wait { !m4Mgr.isBusy && !m4Mgr.isPollInFlight && m4Mgr.targetRPM == 6261 }
         #expect(m4Mgr.targetRPM == 6261) // 80% hot floor of 7826 verified and published!
         m4Mgr.setThermalBoostEnabled(false)
-        try await wait { m4Mgr.mode == .system && !m4Mgr.isBusy }
+        try await wait { m4Mgr.mode == .system && !m4Mgr.isBusy && !m4Mgr.isPollInFlight }
 
         // 4. Auto-Boost preserves pre-boost Manual & Curve modes on release (#358)
         //    AND preserves already-faster channel during unequal-fan escalation (#377)
@@ -816,21 +818,25 @@ struct FanControlTests {
         try await wait { !mgrCurveRace.isBusy && mgrCurveRace.mode == .system && hwCurveRace.events.contains("auto/0") }
         #expect(hwCurveRace.channels().allSatisfy { $0.manual == false })
 
-        // 9. selectCurve() MUST NOT cancel an in-flight emergency safety restoration (#366, #414)
+        // 9. selectCurve() MUST NOT cancel an in-flight emergency safety restoration while mode is still .medium (#366, #458)
         let hwEmerg = MockFans(count: 1)
+        let restoreBlocked = DispatchSemaphore(value: 0)
+        let restoreUnblock = DispatchSemaphore(value: 0)
         let mgrEmerg = try await ready(hwEmerg)
         hwEmerg.peak = 70
         mgrEmerg.selectMedium()
-        try await wait { mgrEmerg.mode == .medium && !mgrEmerg.isBusy }
+        try await wait { mgrEmerg.mode == .medium && !mgrEmerg.isBusy && !mgrEmerg.isPollInFlight }
+        hwEmerg.onRestore = { _ in
+            DispatchQueue.global().async { restoreBlocked.signal() }
+            _ = restoreUnblock.wait(timeout: .now() + 2)
+        }
         hwEmerg.noTemperature = true
-        hwEmerg.failRestoreID = 0
         mgrEmerg.poll()
-        try await wait { mgrEmerg.safetyTripped && mgrEmerg.mode == .unknown }
+        try await wait { restoreBlocked.wait(timeout: .now()) == .success }
+        #expect(mgrEmerg.mode == .medium && mgrEmerg.safetyTripped && mgrEmerg.isBusy)
         hwEmerg.noTemperature = false
-        hwEmerg.failRestoreID = nil
-        mgrEmerg.selectCurve()
-        #expect(mgrEmerg.mode == .unknown) // blocked until confirmed automatic
-        mgrEmerg.selectSystem()
+        mgrEmerg.selectCurve() // MUST be ignored while emergency restore is in flight!
+        restoreUnblock.signal()
         try await wait { mgrEmerg.mode == .system && !mgrEmerg.isBusy }
         #expect(hwEmerg.channels().allSatisfy { $0.manual == false })
 
@@ -991,35 +997,39 @@ struct FanControlTests {
         // Trigger 100°C (release 95°C) with Medium does NOT trip overheating at 95.0°C (#393)
         hwBoost.peak = 70
         mgrBoost.selectMedium()
-        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .medium }
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight && mgrBoost.mode == .medium }
         mgrBoost.setThermalBoostTriggerTemp(100)
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         mgrBoost.setThermalBoostTargetRPM(7000)
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         hwBoost.peak = 101
         mgrBoost.poll()
-        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight && mgrBoost.mode == .thermalBoost }
         hwBoost.peak = 95.0
         mgrBoost.poll()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         #expect(mgrBoost.mode == .thermalBoost)
         #expect(!mgrBoost.safetyTripped)
         hwBoost.peak = 94.0
         mgrBoost.poll()
-        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .medium }
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight && mgrBoost.mode == .medium }
 
         // Hot-floor hysteresis: alternating 95.1°C and 94.9°C with 3000 RPM boost emits ZERO extra writes (#410)
         mgrBoost.selectSystem()
-        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .system }
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight && mgrBoost.mode == .system }
         mgrBoost.setThermalBoostTriggerTemp(90)
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         mgrBoost.setThermalBoostTargetRPM(3000)
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         hwBoost.changeTelemetry(actual: 2000)
         hwBoost.peak = 95.1
         mgrBoost.poll()
-        try await wait { !mgrBoost.isBusy && mgrBoost.mode == .thermalBoost }
+        try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight && mgrBoost.mode == .thermalBoost }
         let writesAtFloor = hwBoost.events.filter { $0.hasPrefix("set/") }.count
         for t in [94.9, 95.1, 94.9, 95.1] {
             hwBoost.peak = t
             mgrBoost.poll()
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await wait { !mgrBoost.isBusy && !mgrBoost.isPollInFlight }
         }
         #expect(hwBoost.events.filter { $0.hasPrefix("set/") }.count == writesAtFloor)
 
@@ -1054,6 +1064,180 @@ struct FanControlTests {
         #expect(mgrRec.isPolling) // background recovery timer stays alive!
         mgrRec.setThermalBoostEnabled(false)
         #expect(!mgrRec.isPolling)
+    }
+
+    @Test @MainActor func round21JitterToleranceBoostCurveEaseOwnershipReleaseAndCancellation() async throws {
+        // 1. Tachometer jitter (+15..+22 RPM above setpoint) on an unchanged channel MUST NOT reject hot writes (#437, #447)
+        let hwJit = MockFans(count: 2) // [6000, 7000]
+        hwJit.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 4805, target: 4800, manual: true),
+            FanChannel(id: 1, minimum: 1000, maximum: 7000, actual: 5615, target: 5600, manual: true),
+        ])
+        hwJit.peak = 96
+        let coreJit = FanControlCore(hardware: hwJit, attempts: 1, pause: {})
+        #expect(coreJit.apply(target: .perChannel([0: 5000, 1: 5600]), channels: hwJit.channels(), token: coreJit.begin()) == .applied(targets: [0: 5000, 1: 5600]))
+
+        // Missing live ch.target during hot manual replacement fails closed with .missingSensor (#450)
+        var nilTarget = hwJit.channels()
+        nilTarget[0].target = nil
+        hwJit.replaceChannels(nilTarget)
+        #expect(coreJit.apply(target: .perChannel([0: 4200, 1: 5600]), channels: hwJit.channels(), token: coreJit.begin()) == .missingSensor)
+
+        // Cancellation during pre-write temperature read emits ZERO set/ writes (#454)
+        let hwCancel = MockFans(count: 1)
+        let coreCancel = FanControlCore(hardware: hwCancel, attempts: 1, pause: {})
+        let tok = coreCancel.begin()
+        hwCancel.onTemperature = { _ = coreCancel.begin() }
+        #expect(coreCancel.apply(ratio: 0.8, channels: hwCancel.channels(), token: tok) == .superseded)
+        #expect(!hwCancel.events.contains { $0.hasPrefix("set/") })
+
+        // System-originated boost below 95°C re-floors to live actual inside apply() if fan accelerated mid-flight (#436, #444)
+        let hwFloor = MockFans(count: 1) // max 6000, actual 2000
+        hwFloor.peak = 92
+        hwFloor.onTemperature = {
+            var chs = hwFloor.channels()
+            chs[0].actual = 5700
+            hwFloor.replaceChannels(chs)
+        }
+        let coreFloor = FanControlCore(hardware: hwFloor, attempts: 1, pause: {})
+        #expect(coreFloor.apply(target: .perChannel([0: 5000]), channels: hwFloor.channels(), token: coreFloor.begin(), floorToLiveActual: true) == .applied(targets: [0: 5700]))
+
+        // 2. Curve easing from 100% -> 93% at 96°C during Auto-Boost holds faster target without dropping to System or losing Curve (#435, #438, #446)
+        let hwEase = MockFans(count: 2)
+        hwEase.replaceChannels([
+            FanChannel(id: 0, minimum: 2317, maximum: 7826, actual: 4000, target: 4000, manual: false),
+            FanChannel(id: 1, minimum: 2317, maximum: 7826, actual: 4000, target: 4000, manual: false),
+        ])
+        hwEase.actualFollowsTarget = true
+        let mgrEase = FanManager(hardware: hwEase, start: false, thermalBoostConfig: .defaultConfig)
+        mgrEase.checkHelper()
+        try await wait { mgrEase.fanCount == 2 && mgrEase.isHelperReady }
+        hwEase.peak = 80; hwEase.cpuAverage = 80
+        mgrEase.selectCurve()
+        try await wait { !mgrEase.isBusy && !mgrEase.isPollInFlight && mgrEase.mode == .curve }
+        hwEase.peak = 93; hwEase.cpuAverage = 81
+        mgrEase.poll()
+        try await wait { !mgrEase.isBusy && !mgrEase.isPollInFlight && mgrEase.mode == .thermalBoost }
+        hwEase.peak = 97; hwEase.cpuAverage = 87
+        mgrEase.poll()
+        try await wait { !mgrEase.isBusy && !mgrEase.isPollInFlight && hwEase.channels().map(\.target) == [7826, 7826] }
+        hwEase.peak = 96; hwEase.cpuAverage = 84
+        mgrEase.poll()
+        try await wait { !mgrEase.isBusy && !mgrEase.isPollInFlight }
+        #expect(mgrEase.mode == .thermalBoost)
+        #expect(hwEase.channels().map(\.target) == [7826, 7826])
+        hwEase.peak = 80; hwEase.cpuAverage = 70
+        mgrEase.poll()
+        try await wait { !mgrEase.isBusy && !mgrEase.isPollInFlight && mgrEase.mode == .curve }
+
+        // 3. High + 100°C trigger (release 95°C) with 5000 RPM boost holds safely at 95.0°C and restores High at 94.0°C (#439, #452)
+        let hwRel = MockFans(count: 1) // max 6000
+        hwRel.actualFollowsTarget = true
+        let mgrRel = FanManager(hardware: hwRel, start: false, thermalBoostConfig: FanThermalBoostConfig(isEnabled: true, triggerTempC: 100, targetRPM: 5000))
+        mgrRel.checkHelper()
+        try await wait { mgrRel.fanCount == 1 && mgrRel.isHelperReady }
+        hwRel.peak = 70
+        mgrRel.selectHigh()
+        try await wait { !mgrRel.isBusy && !mgrRel.isPollInFlight && mgrRel.mode == .high }
+        hwRel.peak = 101
+        mgrRel.poll()
+        try await wait { !mgrRel.isBusy && !mgrRel.isPollInFlight && mgrRel.mode == .thermalBoost }
+        hwRel.peak = 95.0
+        mgrRel.poll()
+        try await wait { !mgrRel.isBusy && !mgrRel.isPollInFlight }
+        #expect(mgrRel.mode == .thermalBoost && !mgrRel.safetyTripped)
+        hwRel.peak = 94.0
+        mgrRel.poll()
+        try await wait { !mgrRel.isBusy && !mgrRel.isPollInFlight && mgrRel.mode == .high }
+
+        // 4. System-originated boost preserves faster Fan 1 (5900 RPM) across RPM edit 5000 -> 5250 (#445)
+        let hwSys = MockFans(count: 2)
+        hwSys.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 2000, target: 2000, manual: false),
+            FanChannel(id: 1, minimum: 1000, maximum: 7000, actual: 5900, target: 5900, manual: false),
+        ])
+        hwSys.actualFollowsTarget = true
+        let mgrSys = FanManager(hardware: hwSys, start: false, thermalBoostConfig: FanThermalBoostConfig(isEnabled: true, triggerTempC: 90, targetRPM: 5000))
+        mgrSys.checkHelper()
+        try await wait { mgrSys.fanCount == 2 && mgrSys.isHelperReady }
+        hwSys.peak = 92
+        mgrSys.poll()
+        try await wait { !mgrSys.isBusy && !mgrSys.isPollInFlight && mgrSys.mode == .thermalBoost }
+        #expect(hwSys.channels().map(\.target) == [5000, 5900])
+        mgrSys.setThermalBoostTargetRPM(5250)
+        try await wait { !mgrSys.isBusy && !mgrSys.isPollInFlight && hwSys.channels().map(\.target) == [5250, 5900] }
+
+        // 5. Boosted underlying Curve honors 3% hysteresis on 81.0°C <-> 81.1°C fluctuations (#449)
+        let hwHyst = MockFans(count: 1) // max 6000
+        hwHyst.actualFollowsTarget = true
+        let mgrHyst = FanManager(hardware: hwHyst, start: false, thermalBoostConfig: FanThermalBoostConfig(isEnabled: true, triggerTempC: 90, targetRPM: 4500))
+        mgrHyst.checkHelper()
+        try await wait { mgrHyst.fanCount == 1 && mgrHyst.isHelperReady }
+        hwHyst.peak = 81; hwHyst.cpuAverage = 81.0
+        mgrHyst.selectCurve()
+        try await wait { !mgrHyst.isBusy && !mgrHyst.isPollInFlight && mgrHyst.mode == .curve }
+        hwHyst.peak = 92; hwHyst.cpuAverage = 81.0
+        mgrHyst.poll()
+        try await wait { !mgrHyst.isBusy && !mgrHyst.isPollInFlight }
+        let writesBeforeWiggle = hwHyst.events.filter { $0.hasPrefix("set/") }.count
+        for avg in [81.1, 81.0, 81.1, 81.0] {
+            hwHyst.cpuAverage = avg
+            mgrHyst.poll()
+            try await wait { !mgrHyst.isBusy && !mgrHyst.isPollInFlight }
+        }
+        #expect(hwHyst.events.filter { $0.hasPrefix("set/") }.count == writesBeforeWiggle)
+
+        // 6. Replacement write after shrunk channel list does NOT drop Fan 1 from overriddenFanIDs (#441)
+        let hwOwn = MockFans(count: 2)
+        let mgrOwn = try await ready(hwOwn)
+        hwOwn.peak = 70
+        mgrOwn.selectMedium()
+        try await wait { !mgrOwn.isBusy && mgrOwn.mode == .medium }
+        hwOwn.replaceChannels([FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 3000, target: 3000, manual: true)])
+        mgrOwn.checkHelper()
+        try await wait { mgrOwn.fanCount == 1 }
+        let auto1Prior = hwOwn.events.filter { $0 == "auto/1" }.count
+        mgrOwn.selectHigh()
+        try await wait { !mgrOwn.isBusy && hwOwn.events.filter { $0 == "auto/1" }.count > auto1Prior }
+
+        // 7. Disabling Auto-Boost while selectCurve() async evaluation is in flight does NOT cancel Curve (#453)
+        let hwCurveToggle = MockFans(count: 1)
+        let curveEvalStarted = DispatchSemaphore(value: 0)
+        let curveEvalRelease = DispatchSemaphore(value: 0)
+        let mgrCurveToggle = FanManager(hardware: hwCurveToggle, start: false, thermalBoostConfig: .defaultConfig)
+        mgrCurveToggle.checkHelper()
+        try await wait { mgrCurveToggle.fanCount == 1 && mgrCurveToggle.isHelperReady }
+        hwCurveToggle.peak = 92; hwCurveToggle.cpuAverage = 75
+        mgrCurveToggle.poll()
+        try await wait { !mgrCurveToggle.isBusy && !mgrCurveToggle.isPollInFlight && mgrCurveToggle.mode == .thermalBoost }
+        hwCurveToggle.onTemperature = {
+            DispatchQueue.global().async { curveEvalStarted.signal() }
+            _ = curveEvalRelease.wait(timeout: .now() + 2)
+        }
+        mgrCurveToggle.selectCurve()
+        try await wait { curveEvalStarted.wait(timeout: .now()) == .success }
+        hwCurveToggle.onTemperature = nil
+        mgrCurveToggle.setThermalBoostEnabled(false)
+        curveEvalRelease.signal()
+        try await wait { !mgrCurveToggle.isBusy && mgrCurveToggle.mode == .curve }
+        mgrCurveToggle.selectSystem()
+        try await wait { !mgrCurveToggle.isBusy && mgrCurveToggle.mode == .system }
+
+        // 8. Curve 3% deadband MUST NOT prevent Auto-Boost from reaching configured 5000 RPM (#448)
+        let hwDead = MockFans(count: 1) // max 6000
+        hwDead.actualFollowsTarget = true
+        let mgrDead = FanManager(hardware: hwDead, start: false, thermalBoostConfig: FanThermalBoostConfig(isEnabled: true, triggerTempC: 90, targetRPM: 5000))
+        mgrDead.checkHelper()
+        try await wait { mgrDead.fanCount == 1 && mgrDead.isHelperReady }
+        hwDead.peak = 80; hwDead.cpuAverage = 80.0 // 4875 RPM
+        mgrDead.selectCurve()
+        try await wait { !mgrDead.isBusy && !mgrDead.isPollInFlight && mgrDead.mode == .curve }
+        hwDead.peak = 92; hwDead.cpuAverage = 80.8 // prospective 5025 suppressed by 3% deadband -> live 4875 < 5000 - 50!
+        mgrDead.poll()
+        try await wait { !mgrDead.isBusy && !mgrDead.isPollInFlight && mgrDead.mode == .thermalBoost }
+        #expect((hwDead.channels()[0].target ?? 0) >= 5000)
+        mgrDead.selectSystem()
+        try await wait { !mgrDead.isBusy && mgrDead.mode == .system }
     }
 
     /// Gated live-hardware end-to-end proof (runs ONLY when `HYPERMAC_LIVE_FAN_TEST=1` is set).
