@@ -220,11 +220,11 @@ struct FanControlCardView: View {
                     ctx.fill(Path(ellipseIn: dot), with: .color(curveColor))
                 }
 
-                // Live current-temperature marker
+                // Live current-temperature marker (plots actual verified fan target when engaged #609)
                 if let liveT = fan.lastCurveTempC, liveT.isFinite {
                     let clampedT = min(max(liveT, minT), maxT)
-                    let livePct = fan.isCurveEngaged
-                        ? fan.curveProfile.activeTargetPercent(forTempC: liveT)
+                    let livePct = (fan.isCurveEngaged && fan.targetRPM > 0)
+                        ? Double(fan.percent(forRPM: fan.targetRPM))
                         : Double(fan.percent(forRPM: fan.currentRPM))
                     let p = pt(clampedT, livePct)
                     var vline = Path()
