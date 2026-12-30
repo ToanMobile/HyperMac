@@ -167,6 +167,11 @@ final class FanControlCore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if token == generation { claimedFanIDs = [] }
     }
+    /// Individually retires confirmed fans from `claimedFanIDs` on partial rollback failure (#717).
+    func retainOnlyClaimedIfCurrent(_ keepIDs: Set<Int>, token: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if token == generation { claimedFanIDs = claimedFanIDs.intersection(keepIDs) }
+    }
     func recordEmergencyOverheat() {
         lock.lock(); defer { lock.unlock() }
         observedEmergencyOverheat = true
@@ -319,18 +324,60 @@ final class FanControlCore: @unchecked Sendable {
             }
             return mutated
         }
+        var targetsByID: [Int: Int] = [:]
+        var initialTargetsByID: [Int: Double] = [:]
+        var succeededWrittenIDs: Set<Int> = []
+        /// Revalidates live hardware ownership right before ANY rollback so externally claimed fans (written or unwritten)
+        /// are never wiped, while never misclassifying a failed/ignored target write (still at its pre-write target) as external (#708, #709, #712, #713, #718, #722).
+        func computeSafeRollbackTargets(extraExclude: Set<Int> = []) -> (rollback: [Int], externalClaimDetected: Bool) {
+            let baseRollback = floorToLiveActual ? writtenIDs : ids
+            let liveNow = hardware.channels()
+            let writtenSet = Set(writtenIDs)
+            var externalClaimed = extraExclude
+            var externalDetected = false
+            for ch in liveNow {
+                if succeededWrittenIDs.contains(ch.id), let want = targetsByID[ch.id] {
+                    if ch.manual == true, let hwT = ch.target, hwT.isFinite, abs(Int(hwT.rounded()) - want) > 5 {
+                        // Only treat as external takeover if target moved away from BOTH our new target AND the pre-write target
+                        // (if target stayed at pre-write value, hardware ignored our write -> normal verification failure).
+                        let stayedAtPreWrite = initialTargetsByID[ch.id].map { $0.isFinite && abs(hwT - $0) <= 5 } ?? false
+                        if !stayedAtPreWrite {
+                            externalClaimed.insert(ch.id)
+                            externalDetected = true
+                        }
+                    }
+                } else if !writtenSet.contains(ch.id), let exp = expectedOwnedTargets?[ch.id] {
+                    if ch.manual == true, let hwT = ch.target, hwT.isFinite, abs(Int(hwT.rounded()) - exp) > 5 {
+                        externalClaimed.insert(ch.id)
+                        externalDetected = true
+                    }
+                } else if !writtenSet.contains(ch.id) && floorToLiveActual && ch.manual == true {
+                    externalClaimed.insert(ch.id)
+                    externalDetected = true
+                }
+            }
+            let noVisibleExternalManual = !liveNow.isEmpty && !liveNow.contains(where: { $0.manual == true })
+            if noVisibleExternalManual && !externalDetected {
+                return (baseRollback, false)
+            }
+            return (baseRollback.filter { !externalClaimed.contains($0) }, externalDetected)
+        }
         func fail(verdict: FanThermalSafetyVerdict? = nil, fan: Int? = nil, reason: FanWriteFailure = .range, excludeIDs: Set<Int> = []) -> FanOperationResult {
             var isEmergency = false
             if case let .unsafeTemperature(peak, limit) = verdict {
                 isEmergency = peak >= Self.highSpeedMaxSafeTempC || limit >= Self.highSpeedMaxSafeTempC
                 if isEmergency { recordEmergencyOverheat() }
             }
-            let baseRollback = floorToLiveActual ? writtenIDs : ids
-            let rollbackTargets = excludeIDs.isEmpty ? baseRollback : baseRollback.filter { !excludeIDs.contains($0) }
+            let (rollbackTargets, externalDetected) = computeSafeRollbackTargets(extraExclude: excludeIDs)
             let unconfirmed = restoreUnconfirmed(fans: rollbackTargets)
             let restored = unconfirmed.isEmpty
-            if restored { clearClaimedIfCurrent(token) }
+            retainOnlyClaimedIfCurrent(Set(unconfirmed), token: token)
             if !isCurrent(token) { return .superseded }
+            // If failure/verification timeout was caused by another controller claiming a fan during our write (#709, #718),
+            // yield cleanly as .automatic / .externalTakeoverUnconfirmed unless a >= 105°C emergency also occurred.
+            if externalDetected && !isEmergency {
+                return restored ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: unconfirmed)
+            }
             if let verdict {
                 switch verdict {
                 case .missingSensor:
@@ -352,6 +399,9 @@ final class FanControlCore: @unchecked Sendable {
         guard let liveInitial = align(liveInitialRaw, to: channels) else {
             return fail(verdict: .missingSensor)
         }
+        for ch in liveInitial {
+            if let t = ch.target, t.isFinite { initialTargetsByID[ch.id] = t }
+        }
         guard var targets = target.resolveTargets(for: liveInitial) else {
             return fail(verdict: .missingSensor)
         }
@@ -361,7 +411,11 @@ final class FanControlCore: @unchecked Sendable {
         for idx in liveInitial.indices {
             let channel = liveInitial[idx]
             guard isCurrent(token) else {
-                if !writtenIDs.isEmpty { _ = restore(fans: floorToLiveActual ? writtenIDs : ids) }
+                if !writtenIDs.isEmpty {
+                    let (rb, _) = computeSafeRollbackTargets()
+                    let unc = restoreUnconfirmed(fans: rb)
+                    retainOnlyClaimedIfCurrent(Set(unc), token: token)
+                }
                 return .superseded
             }
             // Refresh live temperature and fan telemetry immediately before EVERY write (including Fan 0).
@@ -371,8 +425,7 @@ final class FanControlCore: @unchecked Sendable {
             let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
             // Check fresh >= 105°C emergency limit FIRST before channel or 80% hot-floor checks (#659, #666, #689).
             if let freshStepSample, freshStepSample.peak >= Self.highSpeedMaxSafeTempC {
-                let mutated = align(stepChannelsRaw, to: liveInitial).map { externallyMutatedIDs(in: $0, unwrittenFrom: idx) } ?? []
-                return fail(verdict: .unsafeTemperature(peak: freshStepSample.peak, limit: Self.highSpeedMaxSafeTempC), excludeIDs: mutated)
+                return fail(verdict: .unsafeTemperature(peak: freshStepSample.peak, limit: Self.highSpeedMaxSafeTempC))
             }
             guard let stepChannels = align(stepChannelsRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
@@ -384,22 +437,24 @@ final class FanControlCore: @unchecked Sendable {
                     clearClaimedIfCurrent(token)
                     return .automatic
                 }
-                let unconfirmed = restoreUnconfirmed(fans: writtenIDs)
-                if unconfirmed.isEmpty { clearClaimedIfCurrent(token) }
+                let (rb, _) = computeSafeRollbackTargets()
+                let unconfirmed = restoreUnconfirmed(fans: rb)
+                retainOnlyClaimedIfCurrent(Set(unconfirmed), token: token)
                 if !isCurrent(token) { return .superseded }
                 return unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: unconfirmed)
             }
-            // Single per-channel external-controller ownership boundary for engaged Curve adjustments (#695):
-            // revalidate unwritten previously-owned channels against expected targets and never overwrite or roll back externally changed fans.
+            // Single per-channel external-controller ownership boundary for engaged Curve adjustments (#695, #708, #712, #722):
+            // revalidate unwritten previously-owned channels; if no visible fan is manual, restore owned IDs so global Ftst is cleared.
             let mutatedUnwritten = externallyMutatedIDs(in: stepChannels, unwrittenFrom: idx)
             if !mutatedUnwritten.isEmpty {
-                let stillOwned = ids.filter { !mutatedUnwritten.contains($0) }
-                guard !stillOwned.isEmpty else {
+                let noVisibleManual = !stepChannels.contains(where: { $0.manual == true })
+                let rollbackSet = noVisibleManual ? ids : ids.filter { !mutatedUnwritten.contains($0) }
+                guard !rollbackSet.isEmpty else {
                     clearClaimedIfCurrent(token)
                     return .automatic
                 }
-                let unconfirmed = restoreUnconfirmed(fans: stillOwned)
-                if unconfirmed.isEmpty { clearClaimedIfCurrent(token) }
+                let unconfirmed = restoreUnconfirmed(fans: rollbackSet)
+                retainOnlyClaimedIfCurrent(Set(unconfirmed), token: token)
                 if !isCurrent(token) { return .superseded }
                 return unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: unconfirmed)
             }
@@ -461,19 +516,27 @@ final class FanControlCore: @unchecked Sendable {
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }
             // Atomically check cancellation token and register fan ownership before privileged write (#454, #680, #687).
             guard claimFanIfCurrent(channel.id, token: token) else {
-                if !writtenIDs.isEmpty { _ = restore(fans: floorToLiveActual ? writtenIDs : ids) }
+                if !writtenIDs.isEmpty {
+                    let (rb, _) = computeSafeRollbackTargets()
+                    let unc = restoreUnconfirmed(fans: rb)
+                    retainOnlyClaimedIfCurrent(Set(unc), token: token)
+                }
                 return .superseded
             }
             writtenIDs.append(channel.id)
+            targetsByID[channel.id] = targets[idx]
             if case let .failure(reason) = hardware.setRPM(targets[idx], fan: channel.id) {
                 return fail(fan: channel.id, reason: reason)
             }
+            succeededWrittenIDs.insert(channel.id)
         }
         // Verify all channels on the same queue. No old delayed callback can affect a newer command.
         var unverifiedFan: Int?
         for attempt in 0..<attempts {
             guard isCurrent(token) else {
-                _ = restore(fans: floorToLiveActual ? writtenIDs : ids)
+                let (rb, _) = computeSafeRollbackTargets()
+                let unc = restoreUnconfirmed(fans: rb)
+                retainOnlyClaimedIfCurrent(Set(unc), token: token)
                 return .superseded
             }
             let verifySample = hardware.temperature()
@@ -508,7 +571,9 @@ final class FanControlCore: @unchecked Sendable {
             }?.0.id
             if unverifiedFan == nil {
                 guard isCurrent(token) else {
-                    _ = restore(fans: floorToLiveActual ? writtenIDs : ids)
+                    let (rb, _) = computeSafeRollbackTargets()
+                    let unc = restoreUnconfirmed(fans: rb)
+                    retainOnlyClaimedIfCurrent(Set(unc), token: token)
                     return .superseded
                 }
                 var appliedMap: [Int: Int] = [:]

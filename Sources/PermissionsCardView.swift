@@ -150,12 +150,13 @@ public struct PermissionsCardView: View {
 
                     // 3. SMC Helper (chỉ hiện nếu máy hỗ trợ khóa sạc pin hoặc có quạt)
                     if permissionsManager.needsSMCHelper {
-                        let helperVer = BatteryManager.shared.helperVersion
-                        let helperActionTitle = (helperVer > 0 && helperVer < PrivilegedHelper.requiredVersion)
-                            ? tr("Cập nhật v\(PrivilegedHelper.requiredVersion)", "Update to v\(PrivilegedHelper.requiredVersion)")
-                            : tr("Cài đặt Helper", "Install Helper")
                         let hasBatteryLock = BatteryManager.shared.hasBattery && BatteryManager.shared.chargeLimitSupported
                         let hasFans = FanManager.shared.fanCount > 0
+                        let requiredVer = hasFans ? PrivilegedHelper.requiredFanVersion : PrivilegedHelper.requiredVersion
+                        let helperVer = BatteryManager.shared.helperVersion
+                        let helperActionTitle = (helperVer > 0 && helperVer < requiredVer)
+                            ? tr("Cập nhật v\(requiredVer)", "Update to v\(requiredVer)")
+                            : tr("Cài đặt Helper", "Install Helper")
                         let smcTitle: String = {
                             if hasBatteryLock && hasFans {
                                 return tr("3. Quản lý nguồn SMC & Quạt (Khóa sạc 80%)", "3. Power & Fan SMC Control (80% Lock)")

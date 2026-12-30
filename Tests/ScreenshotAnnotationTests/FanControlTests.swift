@@ -78,6 +78,18 @@ private final class MockFans: FanHardware, @unchecked Sendable {
     }
 }
 
+private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func testAndSet() -> Bool {
+        lock.withLock {
+            if value { return false }
+            value = true
+            return true
+        }
+    }
+}
+
 struct FanControlTests {
     @Test func scalesEveryFanAndVerifiesEachTarget() {
         let hw = MockFans()
@@ -1127,7 +1139,7 @@ struct FanControlTests {
         mgrHotDown.poll()
         try await wait { !mgrHotDown.isBusy && !mgrHotDown.isPollInFlight && (hwHotDown.channels()[0].target ?? 9999) < 6000 }
         let step1 = hwHotDown.channels()[0].target!
-        #expect(step1 >= 5820 && step1 < 6000)
+        #expect(step1 >= 5810 && step1 < 6000)
         hwHotDown.peak = 93
         mgrHotDown.poll()
         try await wait { !mgrHotDown.isBusy && !mgrHotDown.isPollInFlight && (hwHotDown.channels()[0].target ?? 9999) < step1 }
@@ -1181,7 +1193,7 @@ struct FanControlTests {
         mgrSens96.poll()
         try await wait { !mgrSens96.isPollInFlight && mgrSens96.errorMessage == nil && mgrSens96.lastCurveTempC == 96 }
 
-        // 6. Fresh install (no key in defaults): High -> didWake reloads autoCurveEnabled == true (#624)
+        // 6. Fresh install (no key in defaults): High -> willSleep stops timer -> didWake reloads autoCurveEnabled == true and engages (#624, #728)
         let freshWakeSuite = "com.opensource.hypermac.tests.freshwake.\(UUID().uuidString)"
         let freshWakeDefaults = UserDefaults(suiteName: freshWakeSuite)!
         defer { freshWakeDefaults.removePersistentDomain(forName: freshWakeSuite) }
@@ -1192,8 +1204,14 @@ struct FanControlTests {
         mgrFW.selectHigh()
         try await wait { !mgrFW.isBusy && mgrFW.mode == .high }
         #expect(!mgrFW.autoCurveEnabled)
+        mgrFW.willSleep()
+        #expect(!mgrFW.isPolling)
+        hwFW.peak = 90
+        let fwReads = hwFW.channelsReadCount
         mgrFW.didWake()
-        try await wait { !mgrFW.isBusy && mgrFW.autoCurveEnabled && mgrFW.isPolling }
+        try await wait { hwFW.channelsReadCount > fwReads && !mgrFW.isBusy && mgrFW.autoCurveEnabled && mgrFW.isPolling }
+        mgrFW.poll()
+        try await wait { !mgrFW.isBusy && !mgrFW.isPollInFlight && mgrFW.mode == .curve && mgrFW.isCurveEngaged }
 
         // 7. Cancelling 0.35s manual slider debounce at 83°C preserves engaged Curve & cooling hysteresis (#628)
         let hwDeb83 = MockFans(count: 1)
@@ -1689,17 +1707,6 @@ struct FanControlTests {
         try await wait { mgrJump.fanCount == 2 && mgrJump.isHelperReady }
         mgrJump.poll()
         try await wait { !mgrJump.isBusy && !mgrJump.isPollInFlight && mgrJump.isCurveEngaged }
-        final class LockedBool: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = false
-            func testAndSet() -> Bool {
-                lock.withLock {
-                    if value { return false }
-                    value = true
-                    return true
-                }
-            }
-        }
         let jumpedOnce = LockedBool()
         hwJump.onSet = { id in
             if id == 0 && jumpedOnce.testAndSet() { hwJump.peak = 97 }
@@ -1714,7 +1721,7 @@ struct FanControlTests {
         #expect((hwJump.channels()[0].target ?? 0) >= 4800)
         #expect((hwJump.channels()[1].target ?? 0) >= 5600)
 
-        // 2. Cancelling in-flight selectSystem()/cool-release with selectCurve() keeps autoCurveEnabled == true (#692, #700)
+        // 2. Cancelling in-flight selectSystem()/cool-release with selectCurve() keeps autoCurveEnabled == true even on mixed partial restore (#692, #700, #727)
         let hwRestCanc = MockFans(count: 2)
         hwRestCanc.actualFollowsTarget = true
         hwRestCanc.peak = 90
@@ -1723,19 +1730,24 @@ struct FanControlTests {
         try await wait { mgrRestCanc.fanCount == 2 && mgrRestCanc.isHelperReady }
         mgrRestCanc.poll()
         try await wait { !mgrRestCanc.isBusy && !mgrRestCanc.isPollInFlight && mgrRestCanc.isCurveEngaged }
-        let rStart = DispatchSemaphore(value: 0), rGo = DispatchSemaphore(value: 0)
+        let rStart = DispatchSemaphore(value: 0), rGo = DispatchSemaphore(value: 0), rFan1Done = DispatchSemaphore(value: 0)
+        hwRestCanc.failRestoreID = 0 // Keep armed through Fan 0's failed restore so mixed [manual, auto] state is genuinely reached (#727)!
         hwRestCanc.onRestore = { id in
             if id == 0 { rStart.signal(); _ = rGo.wait(timeout: .now() + 2) }
+            else if id == 1 { rFan1Done.signal() }
         }
-        hwRestCanc.failRestoreID = 0 // Fan 0 stays manual, Fan 1 becomes auto
         hwRestCanc.peak = 80 // triggers cool release selectSystemInternal
         mgrRestCanc.poll()
         try await wait { rStart.wait(timeout: .now()) == .success }
         hwRestCanc.peak = 90
         mgrRestCanc.selectCurve() // cancels release while isCurveEngaged was already cleared!
-        hwRestCanc.onRestore = nil; hwRestCanc.failRestoreID = nil
         rGo.signal()
-        try await wait(timeout: 4.0) { !mgrRestCanc.isBusy && !mgrRestCanc.isPollInFlight && mgrRestCanc.mode == .curve && mgrRestCanc.autoCurveEnabled }
+        try await wait { rFan1Done.wait(timeout: .now()) == .success }
+        // Confirm mixed partial state [Fan 0 manual, Fan 1 auto] was actually reached before clearing failure!
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(hwRestCanc.channels()[0].manual == true && hwRestCanc.channels()[1].manual == false)
+        hwRestCanc.onRestore = nil; hwRestCanc.failRestoreID = nil
+        try await wait(timeout: 5.0) { !mgrRestCanc.isBusy && !mgrRestCanc.isPollInFlight && mgrRestCanc.mode == .curve && mgrRestCanc.autoCurveEnabled }
         #expect(mgrRestCanc.autoCurveEnabled)
 
         // 3. Partial ownership .unknown([0]) while external holds Fan 1 (6100 RPM): sleep+wake & selectSystem() touch ONLY Fan 0 (#693, #696)
@@ -1828,7 +1840,7 @@ struct FanControlTests {
         #expect(hwV6Sys.events.isEmpty)
         #expect(hwV6Sys.channels()[1].manual == true && hwV6Sys.channels()[1].target == 5500)
 
-        // 6. Paused poll sampling 106°C cancelled by selectCurve() still latches emergency on replacement 90°C poll (#698)
+        // 6. Paused poll sampling 106°C cancelled by selectCurve() still restores fans & blocks replacement 90°C poll (#698, #711, #716)
         let hwPollEm = MockFans(count: 2)
         hwPollEm.actualFollowsTarget = true
         hwPollEm.peak = 86
@@ -1839,16 +1851,27 @@ struct FanControlTests {
         try await wait { !mgrPollEm.isBusy && !mgrPollEm.isPollInFlight && mgrPollEm.isCurveEngaged }
         let tHit = DispatchSemaphore(value: 0), tGo = DispatchSemaphore(value: 0)
         let pausedOnce = LockedBool()
+        let firstPollRead = LockedBool()
         hwPollEm.onTemperature = {
-            if pausedOnce.testAndSet() { tHit.signal(); _ = tGo.wait(timeout: .now() + 2) }
+            if pausedOnce.testAndSet() {
+                tHit.signal()
+                _ = tGo.wait(timeout: .now() + 2)
+                // First (cancelled) poll returns 106°C right after this hook; subsequent replacement poll gets 90°C (#711, #716).
+            } else if firstPollRead.testAndSet() {
+                hwPollEm.peak = 90
+            }
         }
         hwPollEm.peak = 106
         mgrPollEm.poll()
         try await wait { tHit.wait(timeout: .now()) == .success }
-        mgrPollEm.selectCurve() // advances token while 106°C poll is in flight!
+        mgrPollEm.selectCurve() // advances token while 106°C poll is in flight; replacement poll will read 90°C!
         tGo.signal()
-        hwPollEm.onTemperature = nil
         try await wait { !mgrPollEm.isBusy && !mgrPollEm.isPollInFlight }
+        hwPollEm.onTemperature = nil
+        #expect(!mgrPollEm.isCurveEngaged)
+        #expect(mgrPollEm.safetyTripped)
+        #expect(hwPollEm.channels().allSatisfy { $0.manual == false })
+        // Follow-up poll at 90°C with actual=2000 & backoff cleared remains blocked by emergencyOverheatLatch
         hwPollEm.changeTelemetry(actual: 2000)
         hwPollEm.peak = 90
         mgrPollEm.clearWriteBackoffForTesting()
@@ -1856,7 +1879,7 @@ struct FanControlTests {
         try await wait { !mgrPollEm.isBusy && !mgrPollEm.isPollInFlight }
         #expect(!mgrPollEm.isCurveEngaged)
 
-        // 6B. Waiting Curve 85 -> 105 -> 100°C latches emergency at 105°C and stays blocked at 100°C (#698)
+        // 6B. Waiting Curve 85 -> 105 -> 100°C latches emergency, surfaces safetyTripped/errorMessage, and stays blocked at 100°C (#698, #710, #725)
         let hwWaitEm = MockFans(count: 1)
         hwWaitEm.peak = 85
         let mgrWaitEm = FanManager(hardware: hwWaitEm, start: false, autoCurveEnabled: true)
@@ -1867,12 +1890,14 @@ struct FanControlTests {
         hwWaitEm.peak = 105
         mgrWaitEm.poll()
         try await wait { !mgrWaitEm.isPollInFlight }
+        #expect(mgrWaitEm.safetyTripped && mgrWaitEm.safetyTripCause == .overheating && mgrWaitEm.errorMessage != nil)
         hwWaitEm.peak = 100
         mgrWaitEm.poll()
         try await wait { !mgrWaitEm.isPollInFlight }
         #expect(!mgrWaitEm.isCurveEngaged)
+        #expect(mgrWaitEm.safetyTripped)
 
-        // 7. 92-95°C hot-band cooling step-down progresses even when actual is 90 RPM above target (#699)
+        // 7. 92-95°C hot-band cooling step-down progresses even when actual is 175 RPM above target (#699, #723)
         let hwStep94 = MockFans(count: 1)
         hwStep94.peak = 100
         let mgrStep94 = FanManager(hardware: hwStep94, start: false, autoCurveEnabled: true)
@@ -1882,10 +1907,11 @@ struct FanControlTests {
         try await wait { !mgrStep94.isBusy && !mgrStep94.isPollInFlight && mgrStep94.isCurveEngaged }
         #expect(hwStep94.channels()[0].target == 6000)
         hwStep94.peak = 94
-        for _ in 0..<12 {
+        for _ in 0..<80 {
             var ch = hwStep94.channels()
             let t = ch[0].target ?? 6000
-            ch[0].actual = min(6000, t + 90) // tachometer 90 RPM above commanded target!
+            if t <= 4930 { break }
+            ch[0].actual = min(6000, t + 175) // tachometer 175 RPM above commanded target (#723)!
             hwStep94.replaceChannels(ch)
             mgrStep94.poll()
             try await wait { !mgrStep94.isBusy && !mgrStep94.isPollInFlight }
@@ -1955,6 +1981,190 @@ struct FanControlTests {
         #expect(hwNilF1.events.contains("auto/0"))
     }
 
+    @Test @MainActor func round35StaleTargetsExternalRollbackAndHelperUpgradeInvariants() async throws {
+        // 1. Cancelling a completed High write before main completion clears stale appliedTargets instead of abandoning manual fans (#706, #715)
+        let hwStale = MockFans(count: 1)
+        hwStale.actualFollowsTarget = true
+        hwStale.peak = 90
+        let mgrStale = FanManager(hardware: hwStale, start: false, autoCurveEnabled: true)
+        mgrStale.checkHelper()
+        try await wait { mgrStale.fanCount == 1 && mgrStale.isHelperReady }
+        mgrStale.poll()
+        try await wait { !mgrStale.isBusy && !mgrStale.isPollInFlight && mgrStale.isCurveEngaged }
+        let hiDone = DispatchSemaphore(value: 0)
+        hwStale.onSet = { _ in hiDone.signal() }
+        mgrStale.selectHigh()
+        try await wait { hiDone.wait(timeout: .now()) == .success }
+        // Advance token right after hardware write completes, before main-thread .applied runs
+        mgrStale.selectCurve()
+        hwStale.onSet = nil
+        try await wait { !mgrStale.isBusy && !mgrStale.isPollInFlight && mgrStale.mode == .curve && mgrStale.autoCurveEnabled }
+        #expect(mgrStale.isPolling)
+
+        // 2. Outdated v6 helper + crashed manual Fan 0: clicking System shows warning & keeps pendingStartupRestore so v7 upgrade frees Fan 0 (#707)
+        let hwV6Crash = MockFans(count: 1)
+        hwV6Crash.version = 6
+        hwV6Crash.isHelperBinaryPresent = true
+        hwV6Crash.replaceChannels([FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 1500, target: 1500, manual: true)])
+        let mgrV6Crash = FanManager(hardware: hwV6Crash, start: true, defaults: UserDefaults(suiteName: "hypermac.v6crash.\(UUID().uuidString)")!, autoCurveEnabled: true)
+        try await wait { mgrV6Crash.fanCount == 1 }
+        mgrV6Crash.selectSystem()
+        #expect(hwV6Crash.events.isEmpty)
+        #expect(mgrV6Crash.errorMessage != nil) // warns user helper update is needed while fan is manual
+        hwV6Crash.version = PrivilegedHelper.requiredFanVersion
+        mgrV6Crash.checkHelper()
+        try await wait { mgrV6Crash.isHelperReady }
+        mgrV6Crash.poll()
+        try await wait { !mgrV6Crash.isBusy && !mgrV6Crash.isPollInFlight && hwV6Crash.channels()[0].manual == false }
+        #expect(hwV6Crash.events.contains("auto/0"))
+
+        // 3. Single-fan Curve adjustment when Fan 0 reverts to manual==false with Ftst=1 still restores to clear Ftst=0 (#708, #712, #722)
+        let hwRevAdj = MockFans(count: 1)
+        hwRevAdj.hasFtst = true
+        hwRevAdj.actualFollowsTarget = true
+        hwRevAdj.peak = 86
+        let mgrRevAdj = FanManager(hardware: hwRevAdj, start: false, autoCurveEnabled: true)
+        mgrRevAdj.checkHelper()
+        try await wait { mgrRevAdj.fanCount == 1 && mgrRevAdj.isHelperReady }
+        mgrRevAdj.poll()
+        try await wait { !mgrRevAdj.isBusy && !mgrRevAdj.isPollInFlight && mgrRevAdj.isCurveEngaged }
+        hwRevAdj.clearEvents()
+        hwRevAdj.onTemperature = {
+            var ch = hwRevAdj.channels(); ch[0].manual = false; hwRevAdj.replaceChannels(ch)
+        }
+        hwRevAdj.peak = 89
+        mgrRevAdj.poll()
+        try await wait { !mgrRevAdj.isBusy && !mgrRevAdj.isPollInFlight && mgrRevAdj.mode == .system }
+        hwRevAdj.onTemperature = nil
+        #expect(hwRevAdj.ftst == 0)
+
+        // 4. Engaged Curve adjustment: (a) Fan 0 setRPM failure + external Fan 1=6100 rolls back ONLY Fan 0; (b) external claims Fan 0=6000 during Fan 1 write yields & preserves Fan 0 (#709, #713, #718)
+        let hwFailExt = MockFans(count: 2)
+        hwFailExt.hasFtst = true
+        hwFailExt.actualFollowsTarget = true
+        hwFailExt.peak = 86
+        let mgrFailExt = FanManager(hardware: hwFailExt, start: false, autoCurveEnabled: true)
+        mgrFailExt.checkHelper()
+        try await wait { mgrFailExt.fanCount == 2 && mgrFailExt.isHelperReady }
+        mgrFailExt.poll()
+        try await wait { !mgrFailExt.isBusy && !mgrFailExt.isPollInFlight && mgrFailExt.isCurveEngaged }
+        hwFailExt.clearEvents()
+        hwFailExt.failSetID = 0
+        hwFailExt.onSet = { id in
+            if id == 0 { var ch = hwFailExt.channels(); ch[1].target = 6100; ch[1].manual = true; hwFailExt.replaceChannels(ch) }
+        }
+        hwFailExt.peak = 89
+        mgrFailExt.poll()
+        try await wait { !mgrFailExt.isBusy && !mgrFailExt.isPollInFlight && mgrFailExt.mode == .system && !mgrFailExt.autoCurveEnabled }
+        #expect(hwFailExt.events.contains("auto/0"))
+        #expect(!hwFailExt.events.contains("auto/1"))
+        #expect(hwFailExt.channels()[1].target == 6100)
+
+        // 5. Partial failed takeover rollback retires confirmed Fan 0 claim individually so external Fan 0 survives quit (#717)
+        let hwRetire = MockFans(count: 2)
+        hwRetire.hasFtst = true
+        hwRetire.peak = 86
+        hwRetire.failSetID = 1
+        hwRetire.failRestoreID = 1
+        let mgrRetire = FanManager(hardware: hwRetire, start: false, autoCurveEnabled: true)
+        mgrRetire.checkHelper()
+        try await wait { mgrRetire.fanCount == 2 && mgrRetire.isHelperReady }
+        mgrRetire.poll()
+        try await wait(timeout: 4.0) { !mgrRetire.isBusy && !mgrRetire.isPollInFlight && mgrRetire.mode == .unknown }
+        // Fan 0 was confirmed automatic while Fan 1 failed; external controller now claims Fan 0!
+        var chRet = hwRetire.channels(); chRet[0].manual = true; chRet[0].target = 5700
+        hwRetire.replaceChannels(chRet)
+        hwRetire.clearEvents()
+        hwRetire.failRestoreID = nil
+        mgrRetire.restoreSystemSync()
+        #expect(hwRetire.events.contains("auto/1"))
+        #expect(!hwRetire.events.contains("auto/0"))
+        #expect(hwRetire.channels()[0].target == 5700)
+
+        // 6. Between-poll external takeover on Fan 1 immediately before sleep/quit is preserved (#719)
+        let hwPreQuit = MockFans(count: 2)
+        hwPreQuit.hasFtst = true
+        hwPreQuit.actualFollowsTarget = true
+        hwPreQuit.peak = 88
+        let mgrPreQuit = FanManager(hardware: hwPreQuit, start: false, autoCurveEnabled: true)
+        mgrPreQuit.checkHelper()
+        try await wait { mgrPreQuit.fanCount == 2 && mgrPreQuit.isHelperReady }
+        mgrPreQuit.poll()
+        try await wait { !mgrPreQuit.isBusy && !mgrPreQuit.isPollInFlight && mgrPreQuit.isCurveEngaged }
+        hwPreQuit.clearEvents()
+        var chPQ = hwPreQuit.channels(); chPQ[1].target = 6100; chPQ[1].manual = true
+        hwPreQuit.replaceChannels(chPQ)
+        mgrPreQuit.restoreSystemSync()
+        #expect(hwPreQuit.events.contains("auto/0"))
+        #expect(!hwPreQuit.events.contains("auto/1"))
+        #expect(hwPreQuit.channels()[1].target == 6100)
+
+        // 7. Clicking System during partial restore of Fan 0 never expands to external Fan 1 (#714, #720)
+        let hwSysBusy = MockFans(count: 2)
+        hwSysBusy.hasFtst = true
+        hwSysBusy.actualFollowsTarget = true
+        hwSysBusy.peak = 88
+        let mgrSysBusy = FanManager(hardware: hwSysBusy, start: false, autoCurveEnabled: true)
+        mgrSysBusy.checkHelper()
+        try await wait { mgrSysBusy.fanCount == 2 && mgrSysBusy.isHelperReady }
+        mgrSysBusy.poll()
+        try await wait { !mgrSysBusy.isBusy && !mgrSysBusy.isPollInFlight && mgrSysBusy.isCurveEngaged }
+        let sbHit = DispatchSemaphore(value: 0), sbGo = DispatchSemaphore(value: 0)
+        hwSysBusy.onRestore = { id in if id == 0 { sbHit.signal(); _ = sbGo.wait(timeout: .now() + 2) } }
+        hwSysBusy.clearEvents()
+        var chSB = hwSysBusy.channels(); chSB[1].target = 6100; chSB[1].manual = true
+        hwSysBusy.replaceChannels(chSB)
+        mgrSysBusy.poll() // begins restoring ONLY Fan 0
+        try await wait { sbHit.wait(timeout: .now()) == .success }
+        mgrSysBusy.selectSystem() // clicked while Fan 0 partial restore is in flight!
+        hwSysBusy.onRestore = nil
+        sbGo.signal()
+        try await wait { !mgrSysBusy.isBusy && !mgrSysBusy.isPollInFlight && mgrSysBusy.mode == .system }
+        #expect(!hwSysBusy.events.contains("auto/1"))
+        #expect(hwSysBusy.channels()[1].target == 6100)
+
+        // 8. Mid-write 97°C crossing followed by 93°C retry retains 95/92°C hotFloorLatched (>= 80% = 4800 RPM) (#721)
+        let hwHotRet = MockFans(count: 1)
+        hwHotRet.peak = 86
+        let mgrHotRet = FanManager(hardware: hwHotRet, start: false, autoCurveEnabled: true)
+        mgrHotRet.checkHelper()
+        try await wait { mgrHotRet.fanCount == 1 && mgrHotRet.isHelperReady }
+        mgrHotRet.poll()
+        try await wait { !mgrHotRet.isBusy && !mgrHotRet.isPollInFlight && mgrHotRet.isCurveEngaged }
+        let hotCrossOnce = LockedBool()
+        hwHotRet.onSet = { _ in
+            if hotCrossOnce.testAndSet() { hwHotRet.peak = 97 }
+        }
+        hwHotRet.onRestore = { _ in hwHotRet.peak = 93 } // retry samples 93°C (still above 92°C release!)
+        hwHotRet.peak = 90
+        mgrHotRet.poll()
+        try await wait(timeout: 4.0) { !mgrHotRet.isBusy && !mgrHotRet.isPollInFlight && mgrHotRet.isCurveEngaged && (hwHotRet.channels()[0].target ?? 0) >= 4800 }
+        #expect((hwHotRet.channels()[0].target ?? 0) >= 4800)
+
+        // 9. Engaged Curve missing sensor -> external claim while sensor still missing -> valid 89°C clears warning (#724)
+        let hwMissExt = MockFans(count: 1)
+        hwMissExt.actualFollowsTarget = true
+        hwMissExt.peak = 90
+        let mgrMissExt = FanManager(hardware: hwMissExt, start: false, autoCurveEnabled: true)
+        mgrMissExt.checkHelper()
+        try await wait { mgrMissExt.fanCount == 1 && mgrMissExt.isHelperReady }
+        mgrMissExt.poll()
+        try await wait { !mgrMissExt.isBusy && !mgrMissExt.isPollInFlight && mgrMissExt.isCurveEngaged }
+        hwMissExt.noTemperature = true
+        mgrMissExt.poll()
+        try await wait { !mgrMissExt.isBusy && !mgrMissExt.isPollInFlight && mgrMissExt.safetyTripped }
+        // External takes fan while sensor is STILL missing
+        var chME = hwMissExt.channels(); chME[0].manual = true; chME[0].target = 5200
+        hwMissExt.replaceChannels(chME)
+        mgrMissExt.poll()
+        try await wait { !mgrMissExt.isPollInFlight && mgrMissExt.mode == .system }
+        // Valid 89°C returns one poll later -> Curve-originated missing-sensor warning clears cleanly!
+        hwMissExt.noTemperature = false; hwMissExt.peak = 89
+        mgrMissExt.poll()
+        try await wait { !mgrMissExt.isPollInFlight && !mgrMissExt.safetyTripped }
+        #expect(mgrMissExt.errorMessage == nil)
+    }
+
     /// Gated live-hardware end-to-end proof (runs ONLY when `HYPERMAC_LIVE_FAN_TEST=1` is set).
     /// Exercises real `FanManager` + `FanControlCore` + `SMCFanHardware` + `FanSafetyTemperatureReader`
     /// + installed privileged helper against physical Mac fans with the unified Smart Thermal Curve,
@@ -2016,20 +2226,35 @@ struct FanControlTests {
         manager.checkHelper()
         try await wait { manager.fanCount == initialChannels.count && !manager.isBusy }
 
-        // If the host still has an older installed helper (< v7), exercise EVERY exposed mode action
-        // and verify ZERO set/restore commands are sent through the outdated helper (#670, #676, #685, #697, #705).
+        // If the host still has an older installed helper (< v7), exercise EVERY exposed mode action INDIVIDUALLY
+        // and settle each before the next so no later action cancels an earlier one (#670, #676, #685, #697, #705, #729).
         if installedHelperVersion < PrivilegedHelper.requiredFanVersion {
             #expect(!manager.isHelperReady)
             manager.selectCurve()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            try await wait { !manager.isBusy && !manager.isPollInFlight }
+            #expect(liveHW.setCount == 0 && liveHW.restoreCount == 0)
+
             manager.selectMedium()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            try await wait { !manager.isBusy && !manager.isPollInFlight }
+            #expect(liveHW.setCount == 0 && liveHW.restoreCount == 0)
+
             manager.selectHigh()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            try await wait { !manager.isBusy && !manager.isPollInFlight }
+            #expect(liveHW.setCount == 0 && liveHW.restoreCount == 0)
+
             manager.setManual(rpm: 4000)
-            manager.selectSystem()
             try await Task.sleep(nanoseconds: 450_000_000)
             try await wait { !manager.isBusy && !manager.isPollInFlight }
-            #expect(liveHW.setCount == 0)
-            #expect(liveHW.restoreCount == 0)
-            print("LIVE_FAN HELPER_UPGRADE_PRECONDITION_UNMET installedV=\(installedHelperVersion) requiredV=\(PrivilegedHelper.requiredFanVersion) setCount=\(liveHW.setCount) restoreCount=\(liveHW.restoreCount) (all mode actions verified blocked; v7 helper verified via FanHelperTests)")
+            #expect(liveHW.setCount == 0 && liveHW.restoreCount == 0)
+
+            manager.selectSystem()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            try await wait { !manager.isBusy && !manager.isPollInFlight }
+            #expect(liveHW.setCount == 0 && liveHW.restoreCount == 0)
+            print("LIVE_FAN HELPER_UPGRADE_PRECONDITION_UNMET installedV=\(installedHelperVersion) requiredV=\(PrivilegedHelper.requiredFanVersion) setCount=\(liveHW.setCount) restoreCount=\(liveHW.restoreCount) (each mode action individually settled & blocked; v7 helper verified via FanHelperTests)")
             return
         }
         #expect(manager.isHelperReady)

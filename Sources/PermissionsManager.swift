@@ -132,8 +132,11 @@ public class PermissionsManager: ObservableObject {
             self.hasScreenCapture = screenTrusted
         }
 
-        // 3. SMC Helper (Khóa sạc 80%)
-        let smcInstalled = BatteryManager.shared.isHelperInstalled
+        // 3. SMC Helper (Khóa sạc 80% & Điều khiển quạt — dùng chuẩn v7 khi máy có quạt #726)
+        let hasFans = FanManager.shared.fanCount > 0
+        let smcInstalled = hasFans
+            ? (BatteryManager.shared.isHelperInstalled && FanManager.shared.isHelperReady)
+            : BatteryManager.shared.isHelperInstalled
         if self.hasSMCHelper != smcInstalled {
             self.hasSMCHelper = smcInstalled
         }
@@ -188,7 +191,8 @@ public class PermissionsManager: ObservableObject {
     }
 
     public func installSMCHelper() {
-        BatteryManager.shared.installHelper { [weak self] success in
+        BatteryManager.shared.installHelper { [weak self] _ in
+            FanManager.shared.checkHelper()
             self?.refreshStatus()
         }
     }
