@@ -37,7 +37,8 @@ struct ProFeaturesTests {
                 FanCurveNode(tempC: 40, speedPercent: 20),
                 FanCurveNode(tempC: 60, speedPercent: 50),
                 FanCurveNode(tempC: 80, speedPercent: 100),
-            ]
+            ],
+            systemWhenCool: false
         )
 
         #expect(profile.targetPercent(forTempC: 30) == 20)
@@ -47,6 +48,58 @@ struct ProFeaturesTests {
         #expect(abs(profile.targetPercent(forTempC: 70) - 75) < 0.01)
         #expect(profile.targetPercent(forTempC: 80) == 100)
         #expect(profile.targetPercent(forTempC: 88) == 100)
+        #expect(profile.activeTargetPercent(forTempC: 35) == 20) // compatibility below first node when systemWhenCool == false
+        #expect(profile.activeTargetPercent(forTempC: .nan) == 100)
+    }
+
+    @Test func unifiedFanCurveDefaultMonotonicityTaperAndPersistence() {
+        let def = FanCurveProfile.defaultProfile
+        #expect(def.source == .hotspot)
+        #expect(def.systemWhenCool == true)
+        #expect(def.startTempC == 85)
+        #expect(def.releaseTempC == 80)
+        #expect(def.nodes.map(\.tempC) == [85, 90, 95, 100])
+        #expect(def.nodes.map(\.speedPercent) == [50, 70, 85, 100])
+
+        // Taper smoothly between releaseTempC (80°C -> 30%) and startTempC (85°C -> 50%), and linearly above 85°C
+        #expect(def.activeTargetPercent(forTempC: 70) == 30)
+        #expect(def.activeTargetPercent(forTempC: 80) == 30)
+        #expect(abs(def.activeTargetPercent(forTempC: 82.5) - 40) < 0.01)
+        #expect(def.activeTargetPercent(forTempC: 85) == 50)
+        #expect(abs(def.activeTargetPercent(forTempC: 92.5) - 77.5) < 0.01)
+        #expect(def.activeTargetPercent(forTempC: .infinity) == 100)
+
+        // Clustered upper-bound nodes separate strictly by >= 1°C ([99, 100, 101, 102]) and non-decreasing speeds
+        let clustered = FanCurveProfile(
+            source: .hotspot,
+            nodes: [
+                FanCurveNode(tempC: 102, speedPercent: 50),
+                FanCurveNode(tempC: 102, speedPercent: 70),
+                FanCurveNode(tempC: 102, speedPercent: 85),
+                FanCurveNode(tempC: 102, speedPercent: 100),
+            ],
+            systemWhenCool: false
+        )
+        #expect(clustered.nodes.map(\.tempC) == [99, 100, 101, 102])
+
+        let nonMonotonicSpeed = FanCurveProfile(
+            source: .cpuPeak,
+            nodes: [
+                FanCurveNode(tempC: 85, speedPercent: 50),
+                FanCurveNode(tempC: 90, speedPercent: 40),
+            ],
+            systemWhenCool: false
+        )
+        #expect(nonMonotonicSpeed.targetPercent(forTempC: 90) >= 50)
+
+        // UserDefaults round-trip preserves systemWhenCool == false
+        let suite = "com.opensource.hypermac.tests.curve.v2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        clustered.save(to: defaults)
+        let loaded = FanCurveProfile.load(from: defaults)
+        #expect(loaded.systemWhenCool == false)
+        #expect(loaded.nodes.map(\.tempC) == [99, 100, 101, 102])
     }
 
     @Test func fanCurveHysteresisPreventsChatter() {
