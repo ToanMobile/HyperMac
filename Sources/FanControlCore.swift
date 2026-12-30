@@ -201,6 +201,23 @@ final class FanControlCore: @unchecked Sendable {
         for id in ids { ownedTargets[id] = nil }
     }
 
+    /// Immediately retires positively identified external manual-target takeovers so a subsequent return to HyperMac's old target
+    /// or unreadable target before queued rollback cannot misclassify the external fan as owned (#804).
+    func retireExternallyClaimedIfCurrent(ids: Set<Int>, token: UInt64) {
+        guard !ids.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard token == generation else { return }
+        for id in ids { ownedTargets[id] = nil }
+    }
+
+    /// Promotes a newly taken fan individually from `[]` to `{target}` as soon as its live readback confirms `target` (#803),
+    /// protecting it against external takeovers occurring while later fans are written or verified while keeping stale/ignored writes as `[]`.
+    private func promoteVerifiedChannelIfCurrent(_ fanID: Int, target: Int, token: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard token == generation, let existing = ownedTargets[fanID], existing.isEmpty else { return }
+        ownedTargets[fanID] = [target]
+    }
+
     func recordEmergencyOverheat() {
         lock.lock(); defer { lock.unlock() }
         emergencySequence &+= 1
@@ -562,6 +579,15 @@ final class FanControlCore: @unchecked Sendable {
                 return fail(verdict: .missingSensor)
             }
 
+            // Individually promote any already-written newly taken fan once its readback reaches its commanded target (#803).
+            for w in 0..<idx {
+                let wCh = stepChannels[w]
+                if wCh.manual == true, let hwT = wCh.target, hwT.isFinite,
+                   abs(Int(hwT.rounded()) - targets[w]) <= 5 {
+                    promoteVerifiedChannelIfCurrent(wCh.id, target: targets[w], token: token)
+                }
+            }
+
             // Per-channel external-controller ownership boundary for System -> Curve takeover:
             // never overwrite an unwritten manual fan; roll back only HyperMac-owned non-external fans.
             if floorToLiveActual && stepChannels[idx...].contains(where: { $0.manual == true }) {
@@ -703,6 +729,12 @@ final class FanControlCore: @unchecked Sendable {
             let actualRaw = hardware.channels()
             guard let actual = align(actualRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
+            }
+            for (ch, targetRPM) in zip(actual, targets) {
+                if ch.manual == true, let hwT = ch.target, hwT.isFinite,
+                   abs(Int(hwT.rounded()) - targetRPM) <= 5 {
+                    promoteVerifiedChannelIfCurrent(ch.id, target: targetRPM, token: token)
+                }
             }
             let verifyVerdict = Self.evaluateThermalSafety(
                 sample: verifySample,

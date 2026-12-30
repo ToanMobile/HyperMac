@@ -101,37 +101,40 @@ struct ProFeaturesTests {
         #expect(loaded.systemWhenCool == false)
         #expect(loaded.nodes.map(\.tempC) == [99, 100, 101, 102])
 
-        // Legacy v1 migration: custom >= 85°C curve migrates cleanly, while legacy 45°C curve upgrades to >85°C default (#745, #756)
+        // Legacy v1 migration using the true v1 JSON schema (no systemWhenCool field): custom >= 85°C migrates, legacy 45°C upgrades to >85°C default (#745, #756, #810)
         let migSuite = "com.opensource.hypermac.tests.curve.mig.\(UUID().uuidString)"
         let migDefaults = UserDefaults(suiteName: migSuite)!
         defer { migDefaults.removePersistentDomain(forName: migSuite) }
-        let customV1 = FanCurveProfile(
-            source: .cpuPeak,
-            nodes: [
-                FanCurveNode(tempC: 85, speedPercent: 80),
-                FanCurveNode(tempC: 90, speedPercent: 85),
-                FanCurveNode(tempC: 95, speedPercent: 95),
-                FanCurveNode(tempC: 100, speedPercent: 100),
-            ],
-            systemWhenCool: true
-        )
-        migDefaults.set(try? JSONEncoder().encode(customV1), forKey: FanCurveProfile.legacyStorageKey)
+        let customV1JSON = """
+        {
+          "source": "cpu_peak",
+          "nodes": [
+            {"id": "00000000-0000-0000-0000-000000000001", "tempC": 85, "speedPercent": 80},
+            {"id": "00000000-0000-0000-0000-000000000002", "tempC": 90, "speedPercent": 85},
+            {"id": "00000000-0000-0000-0000-000000000003", "tempC": 95, "speedPercent": 95},
+            {"id": "00000000-0000-0000-0000-000000000004", "tempC": 100, "speedPercent": 100}
+          ]
+        }
+        """
+        migDefaults.set(Data(customV1JSON.utf8), forKey: FanCurveProfile.legacyStorageKey)
         let migratedCustom = FanCurveProfile.load(from: migDefaults)
         #expect(migratedCustom.source == .cpuPeak)
         #expect(migratedCustom.startTempC == 85)
+        #expect(migratedCustom.systemWhenCool == true)
         #expect(migratedCustom.targetPercent(forTempC: 88) >= 80)
 
-        let oldLowV1 = FanCurveProfile(
-            source: .cpuAverage,
-            nodes: [
-                FanCurveNode(tempC: 45, speedPercent: 25),
-                FanCurveNode(tempC: 65, speedPercent: 45),
-                FanCurveNode(tempC: 78, speedPercent: 75),
-                FanCurveNode(tempC: 86, speedPercent: 100),
-            ],
-            systemWhenCool: false
-        )
-        migDefaults.set(try? JSONEncoder().encode(oldLowV1), forKey: FanCurveProfile.legacyStorageKey)
+        let oldLowV1JSON = """
+        {
+          "source": "cpu_avg",
+          "nodes": [
+            {"id": "00000000-0000-0000-0000-000000000011", "tempC": 45, "speedPercent": 25},
+            {"id": "00000000-0000-0000-0000-000000000012", "tempC": 65, "speedPercent": 45},
+            {"id": "00000000-0000-0000-0000-000000000013", "tempC": 78, "speedPercent": 75},
+            {"id": "00000000-0000-0000-0000-000000000014", "tempC": 86, "speedPercent": 100}
+          ]
+        }
+        """
+        migDefaults.set(Data(oldLowV1JSON.utf8), forKey: FanCurveProfile.legacyStorageKey)
         let upgradedDefault = FanCurveProfile.load(from: migDefaults)
         #expect(upgradedDefault.source == .hotspot)
         #expect(upgradedDefault.startTempC == 85)
