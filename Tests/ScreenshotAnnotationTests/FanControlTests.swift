@@ -1028,6 +1028,205 @@ struct FanControlTests {
         hwCancelCore.onTemperature = { _ = coreCancel.begin() }
         #expect(coreCancel.apply(target: .proportional(0.8), channels: hwCancelCore.channels(), token: tok) == .superseded)
         #expect(!hwCancelCore.events.contains { $0.hasPrefix("set/") })
+
+        //     (d) Restored core safety rejections (#632):
+        //         - At 96°C, Fan 1 accelerates to 6900 during Fan 0 write while target is 5600 -> .unsafeTemperature, 0 Fan 1 writes, rollback
+        let hwAccReject = MockFans(count: 2) // [6000, 7000]
+        hwAccReject.peak = 96
+        hwAccReject.onSet = { id in
+            if id == 0 {
+                var chs = hwAccReject.channels()
+                chs[1].actual = 6900
+                hwAccReject.replaceChannels(chs)
+            }
+        }
+        let coreAccReject = FanControlCore(hardware: hwAccReject, attempts: 1, pause: {})
+        #expect(coreAccReject.apply(target: .proportional(0.8), channels: hwAccReject.channels(), token: coreAccReject.begin()) == .unsafeTemperature)
+        #expect(!hwAccReject.events.contains { $0.hasPrefix("set/1/") })
+        #expect(hwAccReject.channels().allSatisfy { $0.manual == false })
+
+        //         - Fan 0 accelerates to 5900 during pre-write read at 96°C while target is 4800 -> .unsafeTemperature, 0 writes
+        let hwF0Acc = MockFans(count: 1)
+        hwF0Acc.peak = 96
+        hwF0Acc.onTemperature = {
+            var chs = hwF0Acc.channels()
+            chs[0].actual = 5900
+            hwF0Acc.replaceChannels(chs)
+        }
+        let coreF0Acc = FanControlCore(hardware: hwF0Acc, attempts: 1, pause: {})
+        #expect(coreF0Acc.apply(target: .proportional(0.8), channels: hwF0Acc.channels(), token: coreF0Acc.begin()) == .unsafeTemperature)
+        #expect(!hwF0Acc.events.contains { $0.hasPrefix("set/") })
+
+        //         - At 104°C, -5 RPM downward ratchet on manual fan -> .unsafeTemperature, rollback
+        let hwRatchet = MockFans(count: 1)
+        hwRatchet.replaceChannels([FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 5000, target: 5000, manual: true)])
+        hwRatchet.peak = 104
+        let coreRatchet = FanControlCore(hardware: hwRatchet, attempts: 1, pause: {})
+        #expect(coreRatchet.apply(target: .perChannel([0: 4995]), channels: hwRatchet.channels(), token: coreRatchet.begin()) == .unsafeTemperature)
+        #expect(hwRatchet.channels().allSatisfy { $0.manual == false })
+
+        //         - Fresh 92->96°C crossing between Fan 0 and Fan 1 writes with enforceHotBoostFloor -> .unsafeTemperature, rollback
+        let hwCross = MockFans(count: 2)
+        hwCross.peak = 92
+        hwCross.onSet = { id in if id == 0 { hwCross.peak = 96 } }
+        let coreCross = FanControlCore(hardware: hwCross, attempts: 1, pause: {})
+        #expect(coreCross.apply(target: .perChannel([0: 4000, 1: 4000]), channels: hwCross.channels(), token: coreCross.begin(), enforceHotBoostFloor: true) == .unsafeTemperature)
+        #expect(hwCross.channels().allSatisfy { $0.manual == false })
+    }
+
+    @Test @MainActor func round30UnifiedCurveRecoveryStepDownYieldAndDebounceSafety() async throws {
+        // 1. Single transient missing-sensor glitch while engaged at 90°C recovers immediately on next valid 90°C poll (#614)
+        let hwGlitch = MockFans(count: 2)
+        hwGlitch.actualFollowsTarget = true
+        let mgrGlitch = FanManager(hardware: hwGlitch, start: false, autoCurveEnabled: true)
+        mgrGlitch.checkHelper()
+        try await wait { mgrGlitch.fanCount == 2 && mgrGlitch.isHelperReady }
+        hwGlitch.peak = 90
+        mgrGlitch.poll()
+        try await wait { !mgrGlitch.isBusy && !mgrGlitch.isPollInFlight && mgrGlitch.isCurveEngaged }
+        hwGlitch.noTemperature = true
+        mgrGlitch.poll()
+        try await wait { !mgrGlitch.isBusy && !mgrGlitch.isPollInFlight && !mgrGlitch.isCurveEngaged && mgrGlitch.safetyTripped }
+        hwGlitch.changeTelemetry(actual: 2000)
+        hwGlitch.noTemperature = false
+        hwGlitch.peak = 90
+        mgrGlitch.poll()
+        try await wait { !mgrGlitch.isBusy && !mgrGlitch.isPollInFlight && mgrGlitch.isCurveEngaged && !mgrGlitch.safetyTripped }
+
+        // 2. Cooling 100°C -> 94°C -> 93°C -> 92.5°C steps down proportionally (<= 180 RPM/step) instead of staying pinned at 100% (#615)
+        let hwHotDown = MockFans(count: 1) // max 6000
+        hwHotDown.actualFollowsTarget = true
+        let mgrHotDown = FanManager(hardware: hwHotDown, start: false, autoCurveEnabled: true)
+        mgrHotDown.checkHelper()
+        try await wait { mgrHotDown.fanCount == 1 && mgrHotDown.isHelperReady }
+        hwHotDown.peak = 100
+        mgrHotDown.poll()
+        try await wait { !mgrHotDown.isBusy && !mgrHotDown.isPollInFlight && hwHotDown.channels()[0].target == 6000 }
+        hwHotDown.peak = 94
+        mgrHotDown.poll()
+        try await wait { !mgrHotDown.isBusy && !mgrHotDown.isPollInFlight && (hwHotDown.channels()[0].target ?? 9999) < 6000 }
+        let step1 = hwHotDown.channels()[0].target!
+        #expect(step1 >= 5820 && step1 < 6000)
+        hwHotDown.peak = 93
+        mgrHotDown.poll()
+        try await wait { !mgrHotDown.isBusy && !mgrHotDown.isPollInFlight && (hwHotDown.channels()[0].target ?? 9999) < step1 }
+
+        // 3. External controller taking manual control on the VERY FIRST poll after startup yields without overwriting (#616, #620, #623)
+        let hwExtFirst = MockFans(count: 2)
+        let mgrExtFirst = FanManager(hardware: hwExtFirst, start: true, defaults: UserDefaults(suiteName: "hypermac.extfirst.\(UUID().uuidString)")!, autoCurveEnabled: true)
+        try await wait { !mgrExtFirst.isBusy && mgrExtFirst.fanCount == 2 && mgrExtFirst.isHelperReady }
+        hwExtFirst.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 5000, target: 5000, manual: true),
+            FanChannel(id: 1, minimum: 1000, maximum: 6000, actual: 2000, target: 0, manual: false),
+        ])
+        hwExtFirst.peak = 86
+        mgrExtFirst.poll()
+        try await wait { !mgrExtFirst.isPollInFlight && !mgrExtFirst.isBusy && mgrExtFirst.mode == .system }
+        #expect(!mgrExtFirst.autoCurveEnabled)
+        #expect(!hwExtFirst.events.contains { $0.hasPrefix("set/") })
+        #expect(hwExtFirst.channels()[0].target == 5000)
+
+        // 4. Lowering curve nodes at steady 88°C clears entry floor so Fan 0 drops to the edited curve (#617)
+        let hwEditFloor = MockFans(count: 2)
+        hwEditFloor.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 5000, target: 0, manual: false),
+            FanChannel(id: 1, minimum: 1000, maximum: 6000, actual: 2000, target: 0, manual: false),
+        ])
+        hwEditFloor.actualFollowsTarget = true
+        let mgrEditFloor = FanManager(hardware: hwEditFloor, start: false, autoCurveEnabled: true)
+        mgrEditFloor.checkHelper()
+        try await wait { mgrEditFloor.fanCount == 2 && mgrEditFloor.isHelperReady }
+        hwEditFloor.peak = 88
+        mgrEditFloor.poll()
+        try await wait { !mgrEditFloor.isBusy && !mgrEditFloor.isPollInFlight && mgrEditFloor.isCurveEngaged }
+        #expect(hwEditFloor.channels()[0].target == 5000)
+        mgrEditFloor.updateCurveNode(id: mgrEditFloor.curveProfile.nodes[0].id, speedPercent: 35)
+        try await wait { !mgrEditFloor.isBusy && !mgrEditFloor.isPollInFlight }
+        mgrEditFloor.updateCurveNode(id: mgrEditFloor.curveProfile.nodes[1].id, speedPercent: 40)
+        try await wait { !mgrEditFloor.isBusy && !mgrEditFloor.isPollInFlight && (hwEditFloor.channels()[0].target ?? 9999) < 3000 }
+        #expect(abs((hwEditFloor.channels()[0].target ?? 0) - 2280) <= 10)
+
+        // 5. Missing-sensor warning clears on valid 96°C telemetry even when needsSpeedup == false (#618, #622, #631)
+        let hwSens96 = MockFans(count: 1)
+        hwSens96.replaceChannels([FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 5900, target: 0, manual: false)])
+        let mgrSens96 = FanManager(hardware: hwSens96, start: false, autoCurveEnabled: true)
+        mgrSens96.checkHelper()
+        try await wait { mgrSens96.fanCount == 1 && mgrSens96.isHelperReady }
+        hwSens96.noTemperature = true
+        mgrSens96.poll()
+        try await wait { !mgrSens96.isPollInFlight && mgrSens96.errorMessage != nil }
+        hwSens96.noTemperature = false
+        hwSens96.peak = 96
+        mgrSens96.poll()
+        try await wait { !mgrSens96.isPollInFlight && mgrSens96.errorMessage == nil && mgrSens96.lastCurveTempC == 96 }
+
+        // 6. Fresh install (no key in defaults): High -> didWake reloads autoCurveEnabled == true (#624)
+        let freshWakeSuite = "com.opensource.hypermac.tests.freshwake.\(UUID().uuidString)"
+        let freshWakeDefaults = UserDefaults(suiteName: freshWakeSuite)!
+        defer { freshWakeDefaults.removePersistentDomain(forName: freshWakeSuite) }
+        let hwFW = MockFans(count: 1)
+        let mgrFW = FanManager(hardware: hwFW, start: true, defaults: freshWakeDefaults)
+        try await wait { !mgrFW.isBusy && mgrFW.fanCount == 1 && mgrFW.isHelperReady }
+        #expect(mgrFW.autoCurveEnabled)
+        mgrFW.selectHigh()
+        try await wait { !mgrFW.isBusy && mgrFW.mode == .high }
+        #expect(!mgrFW.autoCurveEnabled)
+        mgrFW.didWake()
+        try await wait { !mgrFW.isBusy && mgrFW.autoCurveEnabled && mgrFW.isPolling }
+
+        // 7. Cancelling 0.35s manual slider debounce at 83°C preserves engaged Curve & cooling hysteresis (#628)
+        let hwDeb83 = MockFans(count: 1)
+        hwDeb83.actualFollowsTarget = true
+        let mgrDeb83 = FanManager(hardware: hwDeb83, start: false, autoCurveEnabled: true)
+        mgrDeb83.checkHelper()
+        try await wait { mgrDeb83.fanCount == 1 && mgrDeb83.isHelperReady }
+        hwDeb83.peak = 86
+        mgrDeb83.poll()
+        try await wait { !mgrDeb83.isBusy && !mgrDeb83.isPollInFlight && mgrDeb83.isCurveEngaged }
+        hwDeb83.peak = 83
+        mgrDeb83.poll()
+        try await wait { !mgrDeb83.isBusy && !mgrDeb83.isPollInFlight && mgrDeb83.isCurveEngaged }
+        let targetBeforeDeb = hwDeb83.channels()[0].target!
+        mgrDeb83.setManual(rpm: 4000) // pending 0.35s debounce!
+        mgrDeb83.selectCurve()
+        try await wait { !mgrDeb83.isBusy && !mgrDeb83.isPollInFlight }
+        #expect(mgrDeb83.mode == .curve && mgrDeb83.isCurveEngaged)
+        #expect(hwDeb83.channels()[0].target == targetBeforeDeb)
+
+        // 8. Simultaneous external mutation on owned Fan 0 + new auto Fan 1 yields to .system (#629)
+        let hwSimul = MockFans(count: 1)
+        hwSimul.actualFollowsTarget = true
+        let mgrSimul = FanManager(hardware: hwSimul, start: false, autoCurveEnabled: true)
+        mgrSimul.checkHelper()
+        try await wait { mgrSimul.fanCount == 1 && mgrSimul.isHelperReady }
+        hwSimul.peak = 88
+        mgrSimul.poll()
+        try await wait { !mgrSimul.isBusy && !mgrSimul.isPollInFlight && mgrSimul.isCurveEngaged }
+        hwSimul.replaceChannels([
+            FanChannel(id: 0, minimum: 1000, maximum: 6000, actual: 5000, target: 5000, manual: true),
+            FanChannel(id: 1, minimum: 1000, maximum: 6000, actual: 2000, target: 0, manual: false),
+        ])
+        hwSimul.peak = 90
+        mgrSimul.poll()
+        try await wait { !mgrSimul.isBusy && !mgrSimul.isPollInFlight && mgrSimul.mode == .system }
+        #expect(!mgrSimul.autoCurveEnabled)
+
+        // 9. Explicit selectCurve() after 106°C trip at 90°C re-engages safely (#619)
+        let hwManualRe = MockFans(count: 1)
+        hwManualRe.actualFollowsTarget = true
+        let mgrManualRe = FanManager(hardware: hwManualRe, start: false, autoCurveEnabled: true)
+        mgrManualRe.checkHelper()
+        try await wait { mgrManualRe.fanCount == 1 && mgrManualRe.isHelperReady }
+        hwManualRe.peak = 90
+        mgrManualRe.poll()
+        try await wait { !mgrManualRe.isBusy && !mgrManualRe.isPollInFlight && mgrManualRe.isCurveEngaged }
+        hwManualRe.peak = 106
+        mgrManualRe.poll()
+        try await wait { !mgrManualRe.isBusy && !mgrManualRe.isPollInFlight && mgrManualRe.safetyTripped }
+        hwManualRe.changeTelemetry(actual: 2000)
+        hwManualRe.peak = 90
+        mgrManualRe.selectCurve()
+        try await wait { !mgrManualRe.isBusy && !mgrManualRe.isPollInFlight && mgrManualRe.isCurveEngaged }
     }
 
     /// Gated live-hardware end-to-end proof (runs ONLY when `HYPERMAC_LIVE_FAN_TEST=1` is set).
@@ -1086,17 +1285,17 @@ struct FanControlTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        // Build a curve with startTempC below current peak so live hardware proves proportional engagement -> steady hold -> cool release
+        // Build a curve requesting < 80% below 95°C so >= 95°C live hardware explicitly exercises the 80% hot-floor (#633)
         let lowStart = max(FanCurveNode.minTempC, min(85.0, floor(initialSample.peak - 5.0)))
         let manager = FanManager(hardware: liveHW, start: false, defaults: defaults, autoCurveEnabled: true)
         defer { manager.restoreSystemSync() }
         manager.curveProfile = FanCurveProfile(
             source: .hotspot,
             nodes: [
-                FanCurveNode(tempC: lowStart, speedPercent: 85),
-                FanCurveNode(tempC: min(100, lowStart + 5), speedPercent: 90),
-                FanCurveNode(tempC: min(101, lowStart + 10), speedPercent: 95),
-                FanCurveNode(tempC: min(102, lowStart + 15), speedPercent: 100),
+                FanCurveNode(tempC: lowStart, speedPercent: 60),
+                FanCurveNode(tempC: min(94, lowStart + 4), speedPercent: 70),
+                FanCurveNode(tempC: 95, speedPercent: 85),
+                FanCurveNode(tempC: 100, speedPercent: 100),
             ],
             systemWhenCool: true
         )
@@ -1104,7 +1303,7 @@ struct FanControlTests {
         manager.checkHelper()
         try await wait { manager.fanCount == initialChannels.count && manager.isHelperReady }
 
-        // 1. Engage Smart Thermal Curve and verify steady-state across 5 polls
+        // 1. Engage Smart Thermal Curve and verify steady-state + >=80% floor whenever peak >= 95°C across 5 polls
         manager.poll()
         try await wait { manager.mode == .curve && manager.isCurveEngaged && !manager.isBusy && !manager.isPollInFlight }
         for idx in 1...5 {
@@ -1113,13 +1312,20 @@ struct FanControlTests {
             try await wait { !manager.isPollInFlight && !manager.isBusy }
             let chs = liveHW.channels()
             let sample = liveHW.temperature()
-            print("LIVE_FAN CURVE_POLL_\(idx) mode=\(manager.mode) engaged=\(manager.isCurveEngaged) peak=\(String(format: "%.1f", sample?.peak ?? -1))C writes=\(liveHW.setCount) \(formatChannels(chs))")
+            let livePeak = sample?.peak ?? -1
+            print("LIVE_FAN CURVE_POLL_\(idx) mode=\(manager.mode) engaged=\(manager.isCurveEngaged) peak=\(String(format: "%.1f", livePeak))C writes=\(liveHW.setCount) \(formatChannels(chs))")
             #expect(manager.mode == .curve && manager.isCurveEngaged)
             #expect(chs.allSatisfy { $0.manual == true })
+            if livePeak >= FanControlCore.lowSpeedMaxSafeTempC {
+                #expect(chs.allSatisfy { ch in
+                    let minHot = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum)) - 5
+                    return (ch.target ?? 0) >= Double(minHot)
+                })
+            }
         }
 
         // 2. Verify automatic Curve-to-waiting release when host thermal precondition (< 92°C) is met;
-        //    otherwise explicitly verify hot-floor safety holds >=80% and report the unmet host cooling precondition (#613).
+        //    otherwise explicitly verify per-channel >=80% hot-floor hold and report the unmet host cooling precondition (#613, #633).
         for _ in 0..<12 {
             let p = liveHW.temperature()?.peak ?? 100
             if p < 91.5 { break }
@@ -1147,9 +1353,13 @@ struct FanControlTests {
         } else {
             // Host is under external >=92°C load: verify safety keeps fans engaged at >=80% instead of releasing hot hardware!
             let heldChannels = liveHW.channels()
-            print("LIVE_FAN AUTO_RELEASE_PRECONDITION_UNMET peak=\(String(format: "%.1f", releasePeak))C (host >=92C; hot-floor held) \(formatChannels(heldChannels))")
+            print("LIVE_FAN AUTO_RELEASE_PRECONDITION_UNMET peak=\(String(format: "%.1f", releasePeak))C (host >=92C; hot-floor >=80% verified) \(formatChannels(heldChannels))")
             #expect(manager.mode == .curve && manager.isCurveEngaged)
             #expect(heldChannels.allSatisfy { $0.manual == true })
+            #expect(heldChannels.allSatisfy { ch in
+                let minHot = Int(min(max((ch.maximum * 0.80).rounded(), ch.minimum), ch.maximum)) - 5
+                return (ch.target ?? 0) >= Double(minHot)
+            })
             manager.selectSystem()
             try await wait { manager.mode == .system && !manager.isBusy && !manager.isPollInFlight }
             #expect(liveHW.channels().allSatisfy { $0.manual == false })

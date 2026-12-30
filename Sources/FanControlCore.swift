@@ -300,6 +300,10 @@ final class FanControlCore: @unchecked Sendable {
                   stepChannels.allSatisfy(\.hasValidRange) else {
                 return fail(verdict: .missingSensor)
             }
+            // If taking over automatic fans from macOS and an external controller took manual control before our first write, yield cleanly without overwriting (#623).
+            if !wroteAnyFan && floorToLiveActual && stepChannels.contains(where: { $0.manual == true }) {
+                return .automatic
+            }
             // For Auto-Boost, gate hot floor on a fresh sample (#520), record live actual entry floor independently
             // of temporary 80% hot floor (#487/#497/#521/#529), and preserve faster manual targets on hot jump (#530).
             let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
