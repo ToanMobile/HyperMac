@@ -218,6 +218,11 @@ final class FanControlCore: @unchecked Sendable {
         ownedTargets[fanID] = [target]
     }
 
+    private func recordNewlyWrittenTargetsIfCurrent(_ fanID: Int, preWriteTarget: Int?, newTarget: Int, token: UInt64) {
+        guard let pre = preWriteTarget else { return }
+        lock.withLock { if token == generation, let e = ownedTargets[fanID], e.isEmpty { ownedTargets[fanID] = [pre, newTarget] } }
+    }
+
     func recordEmergencyOverheat() {
         lock.lock(); defer { lock.unlock() }
         emergencySequence &+= 1
@@ -380,7 +385,7 @@ final class FanControlCore: @unchecked Sendable {
     /// - Scans ALL live channels for external claims when `!allowUnownedManual` (including unowned `manual == true, target == nil`)
     ///   while restricting `restoreAuto` strictly to `candidates`.
     /// - Removes confirmed IDs from `ownedTargets`; retains unconfirmed startup/wake/forced IDs as `[]` when `allowUnownedManual == true`.
-    func restoreOwnedSafely(explicitScope: [Int]? = nil, allowUnownedManual: Bool = false) -> RestoreSafelyResult {
+    func restoreOwnedSafely(explicitScope: [Int]? = nil, allowUnownedManual: Bool = false, cancelToken: UInt64? = nil) -> RestoreSafelyResult {
         let initialLedger = ownedTargetsSnapshot()
         let candidates = explicitScope ?? Array(initialLedger.keys).sorted()
 
@@ -398,16 +403,24 @@ final class FanControlCore: @unchecked Sendable {
 
         var externalDetected = false
         var retiredExternal: [Int] = []
+        var retiredSet: Set<Int> = []
         var attempted: [Int] = []
-        var lastLiveChannels: [FanChannel] = []
 
         for id in candidates {
+            if allowUnownedManual, let tok = cancelToken, !isCurrent(tok) { break }
             let liveNow = hardware.channels()
-            lastLiveChannels = liveNow
+            if !allowUnownedManual {
+                for other in liveNow where other.id != id && !retiredSet.contains(other.id) {
+                    if let allowed = lock.withLock({ ownedTargets[other.id] }), !allowed.isEmpty, isPositivelyExternal(other, ledgerEntry: allowed) {
+                        lock.withLock { ownedTargets[other.id] = nil }; retiredExternal.append(other.id); retiredSet.insert(other.id); externalDetected = true
+                    }
+                }
+            }
+            if retiredSet.contains(id) { continue }
             let ledgerEntry = lock.withLock { ownedTargets[id] }
             if let ch = liveNow.first(where: { $0.id == id }), isPositivelyExternal(ch, ledgerEntry: ledgerEntry) {
                 lock.withLock { ownedTargets[id] = nil }
-                retiredExternal.append(id)
+                retiredExternal.append(id); retiredSet.insert(id)
                 externalDetected = true
             } else {
                 attempted.append(id)
@@ -416,9 +429,8 @@ final class FanControlCore: @unchecked Sendable {
         }
 
         if !allowUnownedManual {
-            let liveScan = lastLiveChannels.isEmpty ? hardware.channels() : lastLiveChannels
+            let liveScan = hardware.channels()
             let attemptedSet = Set(attempted)
-            let retiredSet = Set(retiredExternal)
             for ch in liveScan where !attemptedSet.contains(ch.id) && !retiredSet.contains(ch.id) {
                 let entry = lock.withLock { ownedTargets[ch.id] }
                 if isPositivelyExternal(ch, ledgerEntry: entry) {
@@ -482,10 +494,12 @@ final class FanControlCore: @unchecked Sendable {
         floorToLiveActual: Bool = false,
         enforceHotBoostFloor: Bool = false,
         yieldOnExternalDrift: Bool = false,
+        recordHotFloor: Bool = false,
         expectedEmergencySeq: UInt64? = nil,
         onBoostAdjustments: (@Sendable ([Int: Int], Bool) -> Void)? = nil
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
+        let trackHotFloor = enforceHotBoostFloor || recordHotFloor
         var writtenIDs: [Int] = []
 
         func align(_ raw: [FanChannel], to reference: [FanChannel]) -> [FanChannel]? {
@@ -535,13 +549,13 @@ final class FanControlCore: @unchecked Sendable {
             return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed(unrestoredIDs: res.unconfirmed)
         }
 
-        // Queue-level emergency gate: abort with zero set/ writes if an earlier poll observed >= 105°C after this request began.
         if let expectedEmergencySeq, hasNewerEmergency(since: expectedEmergencySeq) {
             return fail(
                 verdict: .unsafeTemperature(peak: Self.highSpeedMaxSafeTempC, limit: Self.highSpeedMaxSafeTempC),
                 alreadyRecordedEmergency: true
             )
         }
+        guard hardware.helperVersion() >= PrivilegedHelper.requiredFanVersion else { return fail(fan: nil, reason: .helper) }
 
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange), target.isValid else { return fail() }
 
@@ -569,7 +583,7 @@ final class FanControlCore: @unchecked Sendable {
             let stepChannelsRaw = hardware.channels()
             let now = ProcessInfo.processInfo.systemUptime
             let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
-            if enforceHotBoostFloor, let freshStepSample {
+            if trackHotFloor, let freshStepSample {
                 recordHotFloorSample(peak: freshStepSample.peak, token: token)
             }
             if let freshStepSample, freshStepSample.peak >= Self.highSpeedMaxSafeTempC {
@@ -601,32 +615,34 @@ final class FanControlCore: @unchecked Sendable {
             if yieldOnExternalDrift {
                 let ledger = ownedTargetsSnapshot()
                 var driftDetected = false
+                var externalToRetire: Set<Int> = []
                 for checkIdx in stepChannels.indices {
                     let ch = stepChannels[checkIdx]
                     if checkIdx < idx {
                         if ch.manual == false {
-                            driftDetected = true; break
+                            driftDetected = true
                         }
                         if let allowed = ledger[ch.id], !allowed.isEmpty,
                            let hwT = ch.target, hwT.isFinite,
                            allowed.allSatisfy({ abs(Int(hwT.rounded()) - $0) > 5 }) {
-                            driftDetected = true; break
+                            driftDetected = true; externalToRetire.insert(ch.id)
                         }
                     } else if !floorToLiveActual {
                         if let allowed = ledger[ch.id] {
                             if ch.manual == false {
-                                driftDetected = true; break
+                                driftDetected = true
                             }
                             if !allowed.isEmpty, let hwT = ch.target, hwT.isFinite,
                                allowed.allSatisfy({ abs(Int(hwT.rounded()) - $0) > 5 }) {
-                                driftDetected = true; break
+                                driftDetected = true; externalToRetire.insert(ch.id)
                             }
                         } else if ch.manual == true {
-                            driftDetected = true; break
+                            driftDetected = true
                         }
                     }
                 }
                 if driftDetected {
+                    retireExternallyClaimedIfCurrent(ids: externalToRetire, token: token)
                     let res = restoreOwnedSafely(explicitScope: nil, allowUnownedManual: false)
                     if !isCurrent(token) { return .superseded }
                     return res.unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: res.unconfirmed)
@@ -688,9 +704,7 @@ final class FanControlCore: @unchecked Sendable {
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }
 
             let stepCh = stepChannels[idx]
-            let preWriteTarget: Int? = (stepCh.manual == true && stepCh.target?.isFinite == true)
-                ? Int(stepCh.target!.rounded())
-                : nil
+            let preWriteTarget: Int? = (stepCh.target?.isFinite == true) ? Int(stepCh.target!.rounded()) : nil
             let wasAlreadyManualAndOwned = (stepCh.manual == true) && (ownedTargetsSnapshot()[channel.id] != nil)
             guard claimFanForWrite(
                 channel.id,
@@ -708,6 +722,7 @@ final class FanControlCore: @unchecked Sendable {
             if case let .failure(reason) = hardware.setRPM(targets[idx], fan: channel.id) {
                 return fail(fan: channel.id, reason: reason)
             }
+            if !wasAlreadyManualAndOwned { recordNewlyWrittenTargetsIfCurrent(channel.id, preWriteTarget: preWriteTarget, newTarget: targets[idx], token: token) }
         }
 
         // Verify all channels on the same serial queue.
@@ -720,7 +735,7 @@ final class FanControlCore: @unchecked Sendable {
             let verifySample = hardware.temperature()
             let verifyNow = ProcessInfo.processInfo.systemUptime
             let freshVerifySample = (verifySample?.isFresh(at: verifyNow) == true) ? verifySample : nil
-            if enforceHotBoostFloor, let freshVerifySample {
+            if trackHotFloor, let freshVerifySample {
                 recordHotFloorSample(peak: freshVerifySample.peak, token: token)
             }
             if let freshVerifySample, freshVerifySample.peak >= Self.highSpeedMaxSafeTempC {
@@ -730,11 +745,18 @@ final class FanControlCore: @unchecked Sendable {
             guard let actual = align(actualRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
             }
-            for (ch, targetRPM) in zip(actual, targets) {
-                if ch.manual == true, let hwT = ch.target, hwT.isFinite,
-                   abs(Int(hwT.rounded()) - targetRPM) <= 5 {
-                    promoteVerifiedChannelIfCurrent(ch.id, target: targetRPM, token: token)
+            let verifyLedger = ownedTargetsSnapshot()
+            var verifyExternal: Set<Int> = []
+            for (ch, targetRPM) in zip(actual, targets) where ch.manual == true {
+                if let hwT = ch.target, hwT.isFinite {
+                    if abs(Int(hwT.rounded()) - targetRPM) <= 5 { promoteVerifiedChannelIfCurrent(ch.id, target: targetRPM, token: token) }
+                    else if let allowed = verifyLedger[ch.id], !allowed.isEmpty, allowed.allSatisfy({ abs(Int(hwT.rounded()) - $0) > 5 }) { verifyExternal.insert(ch.id) }
                 }
+            }
+            if !verifyExternal.isEmpty {
+                retireExternallyClaimedIfCurrent(ids: verifyExternal, token: token)
+                let res = restoreOwnedSafely(explicitScope: nil, allowUnownedManual: false)
+                return isCurrent(token) ? (res.unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: res.unconfirmed)) : .superseded
             }
             let verifyVerdict = Self.evaluateThermalSafety(
                 sample: verifySample,

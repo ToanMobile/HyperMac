@@ -3137,6 +3137,17 @@ struct FanControlTests {
         #expect(hwRetIm.events.contains("auto/0") && !hwRetIm.events.contains("auto/1"))
         #expect(hwRetIm.channels()[1].manual == true && hwRetIm.channels()[1].target == 3500)
 
+        // 6B. Engaged Curve State 4 poll variant of immediate retirement (#834)
+        let hwRetS4 = MockFans(count: 2); hwRetS4.hasFtst = true; hwRetS4.actualFollowsTarget = true; hwRetS4.peak = 86
+        let mgrRS4 = FanManager(hardware: hwRetS4, start: false, autoCurveEnabled: true)
+        mgrRS4.checkHelper(); try await wait { mgrRS4.fanCount == 2 && mgrRS4.isHelperReady }
+        mgrRS4.poll(); try await wait { !mgrRS4.isBusy && !mgrRS4.isPollInFlight && mgrRS4.isCurveEngaged }
+        let oldF1Target = hwRetS4.channels()[1].target!; hwRetS4.clearEvents()
+        var chS4 = hwRetS4.channels(); chS4[1].manual = true; chS4[1].target = 6100; hwRetS4.replaceChannels(chS4)
+        hwRetS4.onRestore = { id in if id == 0 { var ch = hwRetS4.channelsRawForCallback(); ch[1].manual = true; ch[1].target = oldF1Target; hwRetS4.replaceChannels(ch) } }
+        mgrRS4.poll(); try await wait { !mgrRS4.isBusy && !mgrRS4.isPollInFlight && mgrRS4.mode == .system }; hwRetS4.onRestore = nil
+        #expect(hwRetS4.events.contains("auto/0") && !hwRetS4.events.contains("auto/1") && hwRetS4.channels()[1].target == oldF1Target)
+
         // 7. Queued debounced manual slider write is cancelled when helper drops to v6 during debounce (#806)
         let hwDropH = MockFans(count: 1)
         let mgrDH = FanManager(hardware: hwDropH, start: false, autoCurveEnabled: false)

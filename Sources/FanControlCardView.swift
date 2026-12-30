@@ -376,7 +376,8 @@ struct FanControlCardView: View {
             Label(msg, systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: FS.caption))
                 .foregroundStyle(.orange)
-        } else if let notice = fan.yieldNotice {
+        }
+        if let notice = fan.yieldNotice {
             Label(notice, systemImage: "info.circle")
                 .font(.system(size: FS.caption))
                 .foregroundStyle(.secondary)
