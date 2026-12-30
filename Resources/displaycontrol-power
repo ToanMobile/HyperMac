@@ -186,7 +186,7 @@ case "$1" in
         for SUFFIX in Ac Mn Mx Tg Md; do "$SMC" -k "F${ID}${SUFFIX}" -r || exit 3; done
         ;;
     version)
-        echo "HELPER_VERSION:6"
+        echo "HELPER_VERSION:7"
         ;;
     fan-set|fan-auto)
         ACTION="$1"
@@ -308,6 +308,21 @@ case "$1" in
             done
             return 1
         }
+        all_fans_auto() {
+            local fan=0 mode min_info
+            while [ "$fan" -lt "$FNUM" ]; do
+                if [ "${known_modes[$fan]:-0}" = 1 ] || check_key_exists "F${fan}Md"; then
+                    mode=$(fan_number "F${fan}Md") || return 1
+                    [ "$mode" -eq 0 ] || return 1
+                else
+                    # Fail closed on transient F*Md read errors unless F*Mn confirms Intel fpe2-only hardware (#681).
+                    min_info=$("$SMC" -k "F${fan}Mn" -r 2>/dev/null) || return 1
+                    case "$min_info" in *'[fpe2]'*) ;; *) return 1 ;; esac
+                fi
+                fan=$((fan + 1))
+            done
+            return 0
+        }
         auto_all() {
             local fan=0 failed=0
             while [ "$fan" -lt "$FNUM" ]; do
@@ -363,7 +378,9 @@ case "$1" in
             else
                 FAILED=0
                 auto_one "$ID" || FAILED=1
-                clear_test_mode || FAILED=1
+                if [ "$FAILED" -eq 0 ] && all_fans_auto; then
+                    clear_test_mode || FAILED=1
+                fi
                 [ "$FAILED" -eq 0 ] || { echo "ERROR: automatic control not confirmed"; exit 4; }
             fi
             echo "FAN_AUTO_OK"
@@ -385,8 +402,18 @@ case "$1" in
             fi
             if [ "$FAILED" -ne 0 ]; then
                 echo "FAN_SET_ERROR $failed_fan $reason"
-                if auto_all; then echo "ERROR: fan set failed; automatic control restored";
-                else echo "ERROR: fan set failed; automatic control NOT confirmed"; fi
+                if [ "$ID" = "all" ]; then
+                    if auto_all; then echo "ERROR: fan set failed; automatic control restored";
+                    else echo "ERROR: fan set failed; automatic control NOT confirmed"; fi
+                else
+                    RB_FAIL=0
+                    auto_one "$ID" || RB_FAIL=1
+                    if [ "$RB_FAIL" -eq 0 ] && all_fans_auto; then
+                        clear_test_mode || RB_FAIL=1
+                    fi
+                    if [ "$RB_FAIL" -eq 0 ]; then echo "ERROR: fan set failed; automatic control restored";
+                    else echo "ERROR: fan set failed; automatic control NOT confirmed"; fi
+                fi
                 exit 4
             fi
             echo "FAN_SET_OK"

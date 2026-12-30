@@ -60,6 +60,7 @@ public final class FanManager: ObservableObject {
                 manualRequested
                 || mode != .system
                 || safetyTripped
+                || emergencyOverheatLatch
                 || hasTransientSafetyWarning
                 || waitingSensorUnavailable
                 || (autoCurveEnabled && isHelperReady)
@@ -85,10 +86,13 @@ public final class FanManager: ObservableObject {
     private var curveProfileGeneration: UInt64 = 0
     private var hotFloorLatched = false
     private var emergencyOverheatLatch = false
+    private var pendingManualLatchClear = false
     private var pendingDesiredMode: Mode?
     private var pendingWriteStartedHardware = false
     private var hasTransientSafetyWarning = false
+    private var transientSafetyWarningMessage: String? = nil
     private var waitingSensorUnavailable = false
+    private var skipNextWakeRestore = false
     private var curveWriteBackoffUntil: TimeInterval = 0
     private var forceCurveReapply = false
     private var allowEarlyCoolRelease = false
@@ -164,14 +168,21 @@ public final class FanManager: ObservableObject {
         selectSystemInternal(userInitiated: true, keepCurveMode: false)
     }
 
-    private func selectSystemInternal(userInitiated: Bool, keepCurveMode: Bool) {
+    private func selectSystemInternal(userInitiated: Bool, keepCurveMode: Bool, explicitIDs: [Int]? = nil) {
         guard !shuttingDown else { return }
+        cancelPending()
+        waitingSensorUnavailable = false
         if userInitiated {
             autoCurveEnabled = false
             if persistPreferences {
                 FanCurveProfile.saveAutoCurveEnabled(false, to: defaults)
             }
             needsCurveReconcile = false
+            pendingManualLatchClear = false
+            hasTransientSafetyWarning = false
+            transientSafetyWarningMessage = nil
+        } else if !keepCurveMode {
+            pendingManualLatchClear = false
         }
         curveEntryActualFloor = [:]
         curvePeakTempSinceEntryC = nil
@@ -179,11 +190,14 @@ public final class FanManager: ObservableObject {
         lastAppliedCurvePercent = nil
         forceCurveReapply = false
         allowEarlyCoolRelease = false
-        cancelPending()
         appliedTargets = [:]
-        let ids = Array(overriddenFanIDs.union(channels.map(\.id))).sorted()
-        isBusy = !ids.isEmpty
+        let ids = explicitIDs ?? Array(overriddenFanIDs.union(channels.map(\.id))).sorted()
         errorMessage = nil
+        if ids.isEmpty {
+            finishRestore(true, confirmedIDs: [], keepCurveMode: keepCurveMode)
+            return
+        }
+        isBusy = true
         syncPolling()
         let captured = token, core = self.core
         queue.async { [weak self] in
@@ -223,14 +237,12 @@ public final class FanManager: ObservableObject {
             return
         }
         guard mode != .unknown else { errorMessage = unconfirmedMessage; return }
-        // Explicit user Theo nhiệt tap clears any emergency overheat latch below 105°C, matching selectHigh() (#619).
-        emergencyOverheatLatch = false
-        if isBusy && pendingWriteStartedHardware {
-            // Only clear engagement when an actual hardware write was already dispatched (may roll back to auto #595, #597, #602);
-            // cancelling a pre-dispatch 0.35s slider debounce preserves engaged Curve state & cooling hysteresis (#628).
-            isCurveEngaged = false
+        // Only arm manual emergency-latch clear if the latch already existed before this tap (never clear an emergency observed during cancellation #636, #644, #689).
+        let hadEmergencyLatchBeforeTap = emergencyOverheatLatch
+        let observedEmergencyOnCancel = cancelPending()
+        if hadEmergencyLatchBeforeTap && !observedEmergencyOnCancel {
+            pendingManualLatchClear = true
         }
-        cancelPending()
         autoCurveEnabled = true
         if persistPreferences {
             FanCurveProfile.saveAutoCurveEnabled(true, to: defaults)
@@ -245,9 +257,20 @@ public final class FanManager: ObservableObject {
         poll()
     }
 
+    private func shouldClearEntryFloor(from oldProfile: FanCurveProfile, to newProfile: FanCurveProfile) -> Bool {
+        guard let currentTemp = lastCurveTempC else { return true }
+        let oldTarget = oldProfile.activeTargetPercent(forTempC: currentTemp)
+        let newTarget = newProfile.activeTargetPercent(forTempC: currentTemp)
+        if newTarget < oldTarget - 0.01 { return true }
+        if newProfile.systemWhenCool && newProfile.startTempC > oldProfile.startTempC && currentTemp <= newProfile.startTempC {
+            return true
+        }
+        return false
+    }
+
     public func updateCurveNode(id: UUID, tempC: Double? = nil, speedPercent: Double? = nil) {
-        let oldStartTemp = curveProfile.startTempC
-        var nodes = curveProfile.nodes
+        let oldProfile = curveProfile
+        var nodes = oldProfile.nodes
         guard let idx = nodes.firstIndex(where: { $0.id == id }) else { return }
         if let tempC {
             let minBound = idx > 0 ? nodes[idx - 1].tempC + 1.0 : FanCurveNode.minTempC
@@ -261,31 +284,33 @@ public final class FanManager: ObservableObject {
             let clean = speedPercent.isFinite ? speedPercent : nodes[idx].speedPercent
             nodes[idx].speedPercent = min(max(clean, minSpeed), max(minSpeed, maxSpeed))
         }
-        curveProfileGeneration &+= 1
-        curveEntryActualFloor = [:]
-        curvePeakTempSinceEntryC = nil
-        curveProfile = FanCurveProfile(
-            source: curveProfile.source,
+        let newProfile = FanCurveProfile(
+            source: oldProfile.source,
             nodes: nodes,
-            systemWhenCool: curveProfile.systemWhenCool
+            systemWhenCool: oldProfile.systemWhenCool
         )
-        let raisedStartTemp = curveProfile.startTempC > oldStartTemp
+        if shouldClearEntryFloor(from: oldProfile, to: newProfile) {
+            curveProfileGeneration &+= 1
+            curveEntryActualFloor = [:]
+            curvePeakTempSinceEntryC = nil
+        }
+        curveProfile = newProfile
+        let raisedStartTemp = newProfile.startTempC > oldProfile.startTempC
         triggerCurveReconcileIfActive(allowEarlyRelease: raisedStartTemp)
     }
 
     public func setCurveSource(_ source: FanThermalSource) {
         guard curveProfile.source != source else { return }
-        curveProfileGeneration &+= 1
         curveProfile.source = source
         triggerCurveReconcileIfActive(allowEarlyRelease: false)
     }
 
     public func setCurveSystemWhenCool(_ enabled: Bool) {
         guard curveProfile.systemWhenCool != enabled else { return }
-        curveProfileGeneration &+= 1
         curveProfile.systemWhenCool = enabled
-        if !enabled {
-            // Switching to continuous control clears any System-entry floor so lower edited targets apply immediately (#601, #626).
+        if !enabled || lastCurveTempC == nil || lastCurveTempC! <= curveProfile.startTempC {
+            // Switching to continuous control (or enabling cool-release when currently <= startTempC) invalidates System-entry floor (#601, #626, #682).
+            curveProfileGeneration &+= 1
             curveEntryActualFloor = [:]
             curvePeakTempSinceEntryC = nil
         }
@@ -293,13 +318,15 @@ public final class FanManager: ObservableObject {
     }
 
     public func resetCurveToDefault() {
-        let oldStart = curveProfile.startTempC
-        let oldSystemWhenCool = curveProfile.systemWhenCool
-        curveProfileGeneration &+= 1
-        curveEntryActualFloor = [:]
-        curvePeakTempSinceEntryC = nil
-        curveProfile = .defaultProfile
-        let allowsEarly = (!oldSystemWhenCool && curveProfile.systemWhenCool) || (curveProfile.startTempC > oldStart)
+        let oldProfile = curveProfile
+        let newProfile = FanCurveProfile.defaultProfile
+        if shouldClearEntryFloor(from: oldProfile, to: newProfile) {
+            curveProfileGeneration &+= 1
+            curveEntryActualFloor = [:]
+            curvePeakTempSinceEntryC = nil
+        }
+        curveProfile = newProfile
+        let allowsEarly = (!oldProfile.systemWhenCool && newProfile.systemWhenCool) || (newProfile.startTempC > oldProfile.startTempC)
         triggerCurveReconcileIfActive(allowEarlyRelease: allowsEarly)
     }
 
@@ -384,13 +411,30 @@ public final class FanManager: ObservableObject {
         return false
     }
 
-    private func cancelPending() {
+    @discardableResult
+    private func cancelPending() -> Bool {
         pendingApply?.cancel(); pendingApply = nil
         pendingDesiredMode = nil
+        // Single place holding cancellation engagement transition (#634, #640, #646):
+        // clear isCurveEngaged whenever an already-dispatched hardware write is cancelled, while preserving it on pre-dispatch debounces (#628).
+        if pendingWriteStartedHardware {
+            isCurveEngaged = false
+        }
         pendingWriteStartedHardware = false
         isBusy = false
         manualRequested = false
-        token = core.begin()
+        let transition = core.beginTransition()
+        token = transition.token
+        if !transition.previousClaimedIDs.isEmpty {
+            overriddenFanIDs.formUnion(transition.previousClaimedIDs)
+        }
+        if transition.observedEmergency {
+            emergencyOverheatLatch = true
+            safetyTripped = true
+            safetyTripCause = .overheating
+            pendingManualLatchClear = false
+        }
+        return transition.observedEmergency
     }
 
     @discardableResult
@@ -410,11 +454,14 @@ public final class FanManager: ObservableObject {
         guard mode != .unknown else { errorMessage = unconfirmedMessage; return false }
         // Refuse replacement writes that omit previously owned fans until those fans are restored.
         if !overriddenFanIDs.isEmpty && !overriddenFanIDs.isSubset(of: Set(channels.map(\.id))) {
-            selectSystemInternal(userInitiated: false, keepCurveMode: desired == .curve)
+            selectSystemInternal(userInitiated: false, keepCurveMode: desired == .curve, explicitIDs: Array(overriddenFanIDs).sorted())
             return false
         }
         let hadActiveOverride = !overriddenFanIDs.isEmpty || (mode != .system && !(mode == .curve && !isCurveEngaged))
         let capturedProfileGen = curveProfileGeneration
+        if desired != .curve {
+            pendingManualLatchClear = false
+        }
         cancelPending()
         let captured = token, snapshot = channels, core = self.core
         let snapshotIDs = snapshot.map(\.id)
@@ -424,6 +471,7 @@ public final class FanManager: ObservableObject {
         isBusy = true
         errorMessage = nil
         hasTransientSafetyWarning = false
+        transientSafetyWarningMessage = nil
         waitingSensorUnavailable = false
         syncPolling()
         let enforceHotFloor = (desired == .curve)
@@ -445,8 +493,10 @@ public final class FanManager: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, core.isCurrent(captured) else { return }
             self.pendingWriteStartedHardware = true
-            self.overriddenFanIDs.formUnion(snapshotIDs)
-            let rollbackIDs = Array(self.overriddenFanIDs).sorted()
+            if !floorToLiveActual {
+                self.overriddenFanIDs.formUnion(snapshotIDs)
+            }
+            let rollbackIDs = floorToLiveActual ? [] : Array(self.overriddenFanIDs).sorted()
             self.queue.async { [weak self] in
                 let result = core.apply(
                     target: target,
@@ -459,6 +509,7 @@ public final class FanManager: ObservableObject {
                 )
                 DispatchQueue.main.async {
                     guard let self, core.isCurrent(captured) else { return }
+                    let observedEmergencyDuringWrite = core.consumeObservedEmergencyOverheat()
                     self.pendingApply = nil
                     self.pendingDesiredMode = nil
                     self.pendingWriteStartedHardware = false
@@ -467,18 +518,21 @@ public final class FanManager: ObservableObject {
                     appLog("FanControl: operation=\(captured) mode=\(desired) result=\(result)")
                     switch result {
                     case let .applied(targets):
+                        core.clearClaimedIfCurrent(captured)
                         self.mode = desired
                         self.appliedTargets = targets
                         self.overriddenFanIDs.formUnion(targets.keys)
                         self.safetyTripped = false
                         self.safetyTripCause = nil
                         self.emergencyOverheatLatch = false
+                        self.pendingManualLatchClear = false
                         self.hasTransientSafetyWarning = false
+                        self.transientSafetyWarningMessage = nil
                         self.waitingSensorUnavailable = false
                         if desired == .curve {
                             self.isCurveEngaged = true
                             let (raisedByActual, activatedHot) = adjBox.get()
-                            // Ignore entry-floor callbacks invalidated by a subsequent profile edit (#626).
+                            // Ignore entry-floor callbacks invalidated by a subsequent floor-clearing edit (#626, #656, #668).
                             if floorToLiveActual && self.curveProfileGeneration == capturedProfileGen && self.curvePeakTempSinceEntryC != nil {
                                 for (id, actualRPM) in raisedByActual {
                                     self.curveEntryActualFloor[id] = max(self.curveEntryActualFloor[id] ?? 0, actualRPM)
@@ -511,9 +565,11 @@ public final class FanManager: ObservableObject {
                         }
                         self.targetRPM = min(max(verifiedRPM, self.minRPM), self.maxRPM)
                     case .automatic:
-                        // External controller took manual control before our first write on System->Curve takeover -> yield cleanly (#623).
+                        // External controller took manual control of an unwritten fan during System->Curve takeover -> yield cleanly (#604, #623, #645).
                         self.mode = .system; self.isCurveEngaged = false
                         self.autoCurveEnabled = false
+                        self.pendingManualLatchClear = false
+                        self.waitingSensorUnavailable = false
                         self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
                         self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
@@ -528,6 +584,7 @@ public final class FanManager: ObservableObject {
                         self.errorMessage = self.failureMessage(fan: fan, reason: reason)
                     case .missingSensor:
                         self.mode = .system; self.isCurveEngaged = false
+                        self.pendingManualLatchClear = false
                         self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
                         self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
@@ -538,11 +595,13 @@ public final class FanManager: ObservableObject {
                             self.safetyTripped = true
                             self.safetyTripCause = .missingSensor
                         } else {
-                            self.hasTransientSafetyWarning = true
+                            // Keep missing-sensor warning out of temperature-refusal hasTransientSafetyWarning (#655).
+                            self.waitingSensorUnavailable = true
                         }
                         self.errorMessage = tr("Không đọc được cảm biến nhiệt độ hoặc quạt. Đã trả quạt về Hệ thống.",
                                                "Temperature or fan sensors unavailable. Automatic control restored.")
-                    case .unsafeTemperature:
+                    case let .unsafeTemperature(isEmergency):
+                        let emergency = isEmergency || observedEmergencyDuringWrite
                         self.mode = .system; self.isCurveEngaged = false
                         self.appliedTargets = [:]; self.overriddenFanIDs = []; self.targetRPM = 0
                         self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
@@ -550,31 +609,78 @@ public final class FanManager: ObservableObject {
                         if desired == .curve || self.autoCurveEnabled {
                             self.curveWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
                         }
-                        // Refused non-curve replacement (e.g. Medium at >=95°C) while autoCurveEnabled stays transient so Curve recovers after backoff (#614, #619, #625).
-                        if hadActiveOverride && !(desired != .curve && self.autoCurveEnabled) {
+                        let msg = tr("Nhiệt độ quá cao cho mức quạt đã chọn. Đã trả quạt về Hệ thống.",
+                                     "Temperature is too high for the selected fan speed. Automatic control restored.")
+                        if emergency {
+                            // >= 105°C emergency detected during write always latches until < 80°C (#635, #641, #643).
+                            self.emergencyOverheatLatch = true
+                            self.safetyTripped = true
+                            self.safetyTripCause = .overheating
+                            self.pendingManualLatchClear = false
+                            self.hasTransientSafetyWarning = false
+                            self.transientSafetyWarningMessage = nil
+                        } else if hadActiveOverride && !(desired != .curve && self.autoCurveEnabled) {
                             self.safetyTripped = true
                             self.safetyTripCause = .overheating
                         } else {
+                            // Refused non-curve replacement (e.g. Medium at 95–104°C) while autoCurveEnabled stays transient so Curve recovers after backoff.
                             self.hasTransientSafetyWarning = true
+                            self.transientSafetyWarningMessage = msg
                         }
-                        self.errorMessage = tr("Nhiệt độ quá cao cho mức quạt đã chọn. Đã trả quạt về Hệ thống.",
-                                               "Temperature is too high for the selected fan speed. Automatic control restored.")
-                    case .unconfirmed, .missingSensorUnconfirmed, .unsafeTemperatureUnconfirmed:
+                        self.errorMessage = msg
+                    case let .unconfirmed(unrestoredIDs):
                         self.mode = .unknown; self.isCurveEngaged = false
+                        self.overriddenFanIDs = Set(unrestoredIDs)
                         self.appliedTargets = [:]; self.targetRPM = 0
                         self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
                         self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
-                        if result == .missingSensorUnconfirmed {
-                            self.safetyTripped = true
-                            self.safetyTripCause = .missingSensor
-                        } else if result == .unsafeTemperatureUnconfirmed {
-                            self.safetyTripped = true
-                            self.safetyTripCause = .overheating
+                        self.unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
+                        if desired == .curve || self.autoCurveEnabled {
+                            self.curveWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
+                        }
+                        self.errorMessage = self.unconfirmedMessage
+                    case let .missingSensorUnconfirmed(unrestoredIDs):
+                        self.mode = .unknown; self.isCurveEngaged = false
+                        self.overriddenFanIDs = Set(unrestoredIDs)
+                        self.appliedTargets = [:]; self.targetRPM = 0
+                        self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
+                        self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
+                        self.safetyTripped = true
+                        self.safetyTripCause = .missingSensor
+                        self.pendingManualLatchClear = false
+                        self.unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
+                        if desired == .curve || self.autoCurveEnabled {
+                            self.curveWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
+                        }
+                        self.errorMessage = self.unconfirmedMessage
+                    case let .unsafeTemperatureUnconfirmed(isEmergency, unrestoredIDs):
+                        let emergency = isEmergency || observedEmergencyDuringWrite
+                        self.mode = .unknown; self.isCurveEngaged = false
+                        self.overriddenFanIDs = Set(unrestoredIDs)
+                        self.appliedTargets = [:]; self.targetRPM = 0
+                        self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
+                        self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
+                        self.safetyTripped = true
+                        self.safetyTripCause = .overheating
+                        if emergency {
+                            self.emergencyOverheatLatch = true
+                            self.pendingManualLatchClear = false
                         }
                         self.unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
                         if desired == .curve || self.autoCurveEnabled {
                             self.curveWriteBackoffUntil = ProcessInfo.processInfo.systemUptime + 10
                         }
+                        self.errorMessage = self.unconfirmedMessage
+                    case let .externalTakeoverUnconfirmed(unrestoredIDs):
+                        self.mode = .unknown; self.isCurveEngaged = false
+                        self.autoCurveEnabled = false
+                        self.pendingManualLatchClear = false
+                        self.waitingSensorUnavailable = false
+                        self.overriddenFanIDs = Set(unrestoredIDs)
+                        self.appliedTargets = [:]; self.targetRPM = 0
+                        self.curveEntryActualFloor = [:]; self.curvePeakTempSinceEntryC = nil
+                        self.hotFloorLatched = false; self.lastAppliedCurvePercent = nil
+                        self.unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
                         self.errorMessage = self.unconfirmedMessage
                     case .superseded: break
                     }
@@ -620,6 +726,10 @@ public final class FanManager: ObservableObject {
         hotFloorLatched = false
         lastAppliedCurvePercent = nil
         allowEarlyCoolRelease = false
+        waitingSensorUnavailable = false
+        if !keepCurveMode {
+            pendingManualLatchClear = false
+        }
         mode = confirmed ? (keepCurveMode ? .curve : .system) : .unknown
         if confirmed {
             overriddenFanIDs.subtract(confirmedIDs)
@@ -630,7 +740,11 @@ public final class FanManager: ObservableObject {
                 expectedRestoreFanIDs = []
                 if isHelperReady { helperProbeRetriesRemaining = 0 }
             }
-            if !safetyTripped { errorMessage = nil; hasTransientSafetyWarning = false }
+            if !safetyTripped {
+                errorMessage = nil
+                hasTransientSafetyWarning = false
+                transientSafetyWarningMessage = nil
+            }
         } else {
             overriddenFanIDs.formUnion(confirmedIDs)
             unknownRestoreRetryAt = ProcessInfo.processInfo.systemUptime + 10
@@ -645,7 +759,11 @@ public final class FanManager: ObservableObject {
     public func installHelperIfNeeded() {
         guard !isHelperReady else { return }
         BatteryManager.shared.installHelper(enableBatteryProtection: false) { [weak self] _ in
-            Task { @MainActor in self?.refreshHardware(restore: true) }
+            Task { @MainActor in
+                guard let self else { return }
+                let shouldRestore = !self.overriddenFanIDs.isEmpty || self.pendingStartupRestore || !self.expectedRestoreFanIDs.isEmpty
+                self.refreshHardware(restore: shouldRestore)
+            }
         }
     }
 
@@ -795,6 +913,12 @@ public final class FanManager: ObservableObject {
                     }
                 }
                 guard core.isCurrent(captured) else { return }
+                if core.consumeObservedEmergencyOverheat() {
+                    self.emergencyOverheatLatch = true
+                    self.safetyTripped = true
+                    self.safetyTripCause = .overheating
+                    self.pendingManualLatchClear = false
+                }
                 let now = ProcessInfo.processInfo.systemUptime
                 let hadZeroFans = (self.fanCount == 0)
                 self.publish(list)
@@ -820,15 +944,18 @@ public final class FanManager: ObservableObject {
                     }
                 }
 
-                // Complete deferred startup/wake restore AND catch newly discovered manual fans across ALL idle/waiting modes.
+                // Complete deferred startup/wake restore ONLY for fans expected to be restored (never steal unowned external fans #658, #672).
                 if self.isWaitingForSystem && !self.isBusy && !list.isEmpty {
                     let hasUnconfirmedFan = list.contains { !self.confirmedAutoFanIDs.contains($0.id) }
                     if self.pendingStartupRestore && ((self.isHelperReady && (hasUnconfirmedFan || self.expectedRestoreFanIDs.isEmpty)) || hadZeroFans) {
                         self.refreshHardware(restore: true)
                         return
                     }
-                    if self.isHelperReady && list.contains(where: { $0.manual == true && !self.confirmedAutoFanIDs.contains($0.id) }) {
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                    let pendingManualIDs = list
+                        .filter { $0.manual == true && self.expectedRestoreFanIDs.contains($0.id) && !self.confirmedAutoFanIDs.contains($0.id) }
+                        .map(\.id)
+                    if self.isHelperReady && !pendingManualIDs.isEmpty {
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: pendingManualIDs)
                         return
                     }
                 }
@@ -838,48 +965,83 @@ public final class FanManager: ObservableObject {
                 let validTelemetry = !list.isEmpty && list.allSatisfy { $0.hasValidRange && ($0.actual?.isFinite == true) && $0.manual != nil }
                 let freshSample: FanThermalSample? = (sample?.isFresh(at: now) == true) ? sample : nil
 
-                // State 1: Unconfirmed hardware restore -> bounded 10s retry.
+                // State 1: Unconfirmed hardware restore -> bounded 10s retry scoped to owned unrestored fans only (#653, #658).
                 if self.mode == .unknown {
                     if now >= self.unknownRestoreRetryAt {
                         self.unknownRestoreRetryAt = now + 10
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: false)
+                        let retryIDs = self.overriddenFanIDs.isEmpty ? nil : Array(self.overriddenFanIDs).sorted()
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: false, explicitIDs: retryIDs)
                     }
                     return
                 }
 
                 // State 2: Transitional Curve handoff (e.g. switched from High/Medium/Manual or cancelled in-flight write to Curve).
                 if self.mode == .curve && !self.isCurveEngaged && !self.overriddenFanIDs.isEmpty {
-                    // Only clear reserved ownership into State 3 when full automatic-control check (including Ftst==0) confirms (#627).
-                    if validTelemetry && transitionalAutoConfirmed && list.allSatisfy({ $0.manual == false }) && self.overriddenFanIDs.isSubset(of: Set(list.map(\.id))) {
+                    let ownedIDsList = Array(self.overriddenFanIDs).sorted()
+                    let ownedPresent = list.filter { self.overriddenFanIDs.contains($0.id) }
+                    let allOwnedPresent = self.overriddenFanIDs.isSubset(of: Set(list.map(\.id)))
+                    // Only clear reserved ownership into State 3 when full automatic-control check confirms all owned fans (#627, #658).
+                    if validTelemetry && transitionalAutoConfirmed && allOwnedPresent && ownedPresent.allSatisfy({ $0.manual == false }) {
                         self.overriddenFanIDs = []
                         self.appliedTargets = [:]
                     } else {
-                        guard validTelemetry, let freshSample,
+                        // Check fresh >= 105°C emergency FIRST before telemetry or rollback checks (#666).
+                        if let freshSample, freshSample.peak >= FanControlCore.highSpeedMaxSafeTempC {
+                            self.pendingManualLatchClear = false
+                            self.lastCurveTempC = freshSample.temperature(for: self.curveProfile.source)
+                            self.safetyTripped = true
+                            self.safetyTripCause = .overheating
+                            self.emergencyOverheatLatch = true
+                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
+                            self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
+                                                   "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
+                            return
+                        }
+                        guard validTelemetry, allOwnedPresent, let freshSample,
                               let srcTemp = freshSample.temperature(for: self.curveProfile.source) else {
+                            self.pendingManualLatchClear = false
                             self.lastCurveTempC = nil
                             self.safetyTripped = true
                             self.safetyTripCause = .missingSensor
-                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                             self.errorMessage = tr("Mất dữ liệu cảm biến nhiệt độ hoặc quạt: đang trả quạt về Hệ thống.",
                                                    "Missing temperature or fan sensor data: restoring automatic control.")
                             return
                         }
                         self.lastCurveTempC = srcTemp
-                        if freshSample.peak >= FanControlCore.highSpeedMaxSafeTempC {
-                            self.safetyTripped = true
-                            self.safetyTripCause = .overheating
-                            self.emergencyOverheatLatch = true
-                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
-                            self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
-                                                   "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
-                            return
+                        // Consume explicit Theo nhiệt tap against fresh < 105°C sample BEFORE any internal rollback retry (#660, #678).
+                        if self.pendingManualLatchClear {
+                            self.pendingManualLatchClear = false
+                            self.emergencyOverheatLatch = false
+                            self.safetyTripped = false
+                            self.safetyTripCause = nil
+                            self.hasTransientSafetyWarning = false
+                            self.transientSafetyWarningMessage = nil
+                            self.errorMessage = nil
                         }
                         if freshSample.peak < FanControlCore.recoveryTempC {
                             self.emergencyOverheatLatch = false
                         }
-                        // Never bypass an active >=105°C emergency overheat latch before 80°C recovery (#630).
+                        // Never enter manual handoff (floorToLiveActual: false) when any owned fan is automatic (unconfirmed Ftst or partial rollback #638, #647).
+                        if ownedPresent.contains(where: { $0.manual == false }) {
+                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
+                            return
+                        }
+                        // Never overwrite unowned fans (external manual or fast automatic) via partial-owned handoff (#677, #686).
+                        let unownedFans = list.filter { !self.overriddenFanIDs.contains($0.id) }
+                        if !unownedFans.isEmpty {
+                            if unownedFans.contains(where: { $0.manual == true }) {
+                                self.autoCurveEnabled = false
+                                self.pendingManualLatchClear = false
+                                self.selectSystemInternal(userInitiated: false, keepCurveMode: false, explicitIDs: ownedIDsList)
+                            } else {
+                                self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
+                            }
+                            return
+                        }
+                        // Never bypass an active >=105°C emergency overheat latch before 80°C recovery (#630, #644).
                         if self.emergencyOverheatLatch {
-                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                             return
                         }
                         if freshSample.peak >= FanControlCore.lowSpeedMaxSafeTempC {
@@ -892,7 +1054,7 @@ public final class FanManager: ObservableObject {
                         self.forceCurveReapply = false
                         self.allowEarlyCoolRelease = false
                         if !shouldEngage {
-                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                            self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                             return
                         }
                         self.curveEntryActualFloor = [:]
@@ -909,7 +1071,7 @@ public final class FanManager: ObservableObject {
                                 return
                             }
                         }
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                         return
                     }
                 }
@@ -917,19 +1079,29 @@ public final class FanManager: ObservableObject {
                 // State 3: Waiting in System (`.system` OR idle `.curve` with `!isCurveEngaged && overriddenFanIDs.isEmpty`).
                 if self.isWaitingForSystem {
                     if !self.overriddenFanIDs.isEmpty {
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: Array(self.overriddenFanIDs).sorted())
                         return
                     }
-                    // Yield cleanly before ANY automatic takeover if an external controller took manual control of a confirmed-auto fan (#604, #616, #620, #623).
+                    // Yield cleanly before ANY automatic takeover if an external controller holds ANY manual fan not pending wake/startup restore (#604, #672, #677, #686).
                     if (self.mode == .curve || self.autoCurveEnabled) && !self.pendingStartupRestore
-                        && list.contains(where: { $0.manual == true && self.confirmedAutoFanIDs.contains($0.id) }) {
+                        && list.contains(where: { $0.manual == true && !self.expectedRestoreFanIDs.contains($0.id) }) {
                         self.autoCurveEnabled = false
                         self.mode = .system
                         self.forceCurveReapply = false
                         self.allowEarlyCoolRelease = false
+                        self.pendingManualLatchClear = false
+                        if self.waitingSensorUnavailable {
+                            self.waitingSensorUnavailable = false
+                            if self.hasTransientSafetyWarning {
+                                self.errorMessage = self.transientSafetyWarningMessage
+                            } else if !self.safetyTripped {
+                                self.errorMessage = nil
+                            }
+                        }
                         return
                     }
                     guard validTelemetry, let freshSample else {
+                        self.pendingManualLatchClear = false
                         if self.mode == .curve || self.autoCurveEnabled {
                             // Clear stale displayed temperature and track waiting missing-sensor warning separately (#608, #618, #622, #631).
                             self.lastCurveTempC = nil
@@ -946,24 +1118,40 @@ public final class FanManager: ObservableObject {
                     if let srcTemp = freshSample.temperature(for: self.curveProfile.source) {
                         self.lastCurveTempC = srcTemp
                     }
+                    var clearedWarningState = false
+                    if (self.mode == .curve || self.autoCurveEnabled)
+                        && self.safetyTripped
+                        && self.safetyTripCause == .missingSensor
+                        && !self.emergencyOverheatLatch {
+                        self.safetyTripped = false
+                        self.safetyTripCause = nil
+                        clearedWarningState = true
+                    }
                     if self.waitingSensorUnavailable {
                         self.waitingSensorUnavailable = false
-                        if !self.safetyTripped && !self.hasTransientSafetyWarning {
-                            self.errorMessage = nil
-                        }
+                        clearedWarningState = true
                     }
                     if freshSample.peak <= FanControlCore.hotFloorReleaseTempC {
                         self.hotFloorLatched = false
                     }
                     if freshSample.peak < FanControlCore.lowSpeedMaxSafeTempC && self.hasTransientSafetyWarning {
                         self.hasTransientSafetyWarning = false
-                        if !self.safetyTripped { self.errorMessage = nil }
+                        self.transientSafetyWarningMessage = nil
+                        clearedWarningState = true
+                    }
+                    if clearedWarningState {
+                        if self.hasTransientSafetyWarning {
+                            self.errorMessage = self.transientSafetyWarningMessage
+                        } else if !self.safetyTripped {
+                            self.errorMessage = nil
+                        }
                     }
                     if freshSample.peak < FanControlCore.recoveryTempC && (self.safetyTripped || self.emergencyOverheatLatch) {
                         self.safetyTripped = false
                         self.safetyTripCause = nil
                         self.emergencyOverheatLatch = false
                         self.hasTransientSafetyWarning = false
+                        self.transientSafetyWarningMessage = nil
                         self.errorMessage = nil
                     }
 
@@ -977,20 +1165,31 @@ public final class FanManager: ObservableObject {
                         self.mode = .curve
                     }
 
-                    // Evaluate waiting Curve engagement (gate automatic re-entry only on >=105°C emergencyOverheatLatch so transient
-                    // missing-sensor glitches and refused fixed-speed writes recover immediately on valid telemetry #606, #614, #619, #625).
+                    // Evaluate waiting Curve engagement (gate automatic re-entry only on >=105°C emergencyOverheatLatch).
                     if self.mode == .curve && self.isHelperReady && now >= self.curveWriteBackoffUntil,
                        let srcTemp = freshSample.temperature(for: self.curveProfile.source) {
                         let userForced = self.forceCurveReapply
                         self.forceCurveReapply = false
                         self.allowEarlyCoolRelease = false
                         if freshSample.peak >= FanControlCore.highSpeedMaxSafeTempC {
+                            self.pendingManualLatchClear = false
                             if userForced {
+                                let msg = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
+                                             "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
                                 self.hasTransientSafetyWarning = true
-                                self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
-                                                       "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
+                                self.transientSafetyWarningMessage = msg
+                                self.errorMessage = msg
                             }
                             return
+                        }
+                        if self.pendingManualLatchClear {
+                            self.pendingManualLatchClear = false
+                            self.emergencyOverheatLatch = false
+                            self.safetyTripped = false
+                            self.safetyTripCause = nil
+                            self.hasTransientSafetyWarning = false
+                            self.transientSafetyWarningMessage = nil
+                            self.errorMessage = nil
                         }
                         guard !self.emergencyOverheatLatch else { return }
                         let hotOverride = (freshSample.peak >= FanControlCore.lowSpeedMaxSafeTempC)
@@ -1007,21 +1206,15 @@ public final class FanManager: ObservableObject {
                                 return Double(want) > min(ch.actual ?? 0, ch.maximum) + 50
                             }
                             if needsSpeedup {
-                                // Always protect live macOS fan speeds on System->Curve takeover, including continuous mode (#599).
-                                let takeOverFromSystem = list.allSatisfy { $0.manual == false }
+                                // State 3 always takes over automatic fans from macOS (any manual fan yielded above): always floorToLiveActual = true (#599, #677).
                                 var entryFloor: [Int: Int] = [:]
-                                if takeOverFromSystem {
-                                    for ch in list {
-                                        if let ac = ch.actual, ac.isFinite {
-                                            entryFloor[ch.id] = Int(min(ac, ch.maximum).rounded())
-                                        }
+                                for ch in list {
+                                    if let ac = ch.actual, ac.isFinite {
+                                        entryFloor[ch.id] = Int(min(ac, ch.maximum).rounded())
                                     }
-                                    self.curveEntryActualFloor = entryFloor
-                                    self.curvePeakTempSinceEntryC = srcTemp
-                                } else {
-                                    self.curveEntryActualFloor = [:]
-                                    self.curvePeakTempSinceEntryC = nil
                                 }
+                                self.curveEntryActualFloor = entryFloor
+                                self.curvePeakTempSinceEntryC = srcTemp
                                 if let finalResolved = self.resolveCurveTargets(
                                     channels: list,
                                     sample: freshSample,
@@ -1035,7 +1228,7 @@ public final class FanManager: ObservableObject {
                                         displayRPM: display,
                                         mode: .curve,
                                         pendingCurvePercent: finalResolved.effectivePercent,
-                                        floorToLiveActual: takeOverFromSystem
+                                        floorToLiveActual: true
                                     )
                                 }
                             }
@@ -1045,13 +1238,70 @@ public final class FanManager: ObservableObject {
                 }
 
                 // State 4: Active override mode (`.medium`, `.high`, `.manual`, or engaged `.curve`).
+                let ownedIDsList = Array(self.overriddenFanIDs).sorted()
+
+                // 1. Emergency over-temperature (>= 105°C) ALWAYS runs first before drift or telemetry checks (#661, #666).
+                if let freshSample, freshSample.peak >= FanControlCore.highSpeedMaxSafeTempC {
+                    self.pendingManualLatchClear = false
+                    self.lastCurveTempC = freshSample.temperature(for: self.curveProfile.source)
+                    self.safetyTripped = true
+                    self.safetyTripCause = .overheating
+                    self.emergencyOverheatLatch = true
+                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: ownedIDsList)
+                    self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
+                                           "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
+                    return
+                }
+
+                // 2. Check observable external mutation/reversion on owned channels BEFORE all-channel target validity (#629, #648).
+                //    Preserve ownership of every non-changed owned fan (even if temporarily unreadable/absent #671, #679, #688),
+                //    and never restore externally claimed fans (#667); if all visible fans reverted to auto, restore owned IDs to clear Ftst (#673).
+                let ownedChannels = list.filter { self.appliedTargets[$0.id] != nil }
+                let externallyChangedIDs = Set(ownedChannels.filter { ch in
+                    if ch.manual == false { return true }
+                    guard let applied = self.appliedTargets[ch.id], let hwTarget = ch.target, hwTarget.isFinite else { return false }
+                    return abs(Int(hwTarget.rounded()) - applied) > 5
+                }.map(\.id))
+                if !externallyChangedIDs.isEmpty {
+                    self.autoCurveEnabled = false
+                    self.safetyTripped = false
+                    self.safetyTripCause = nil
+                    self.waitingSensorUnavailable = false
+                    self.pendingManualLatchClear = false
+                    self.hasTransientSafetyWarning = false
+                    self.transientSafetyWarningMessage = nil
+                    let allVisibleAuto = !list.isEmpty && list.allSatisfy { $0.manual == false }
+                    let stillOwnedIDs = self.overriddenFanIDs.subtracting(externallyChangedIDs)
+                    if allVisibleAuto {
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: false, explicitIDs: ownedIDsList)
+                    } else if stillOwnedIDs.isEmpty {
+                        self.mode = .system
+                        self.isCurveEngaged = false
+                        self.overriddenFanIDs = []
+                        self.appliedTargets = [:]
+                        self.targetRPM = 0
+                        self.curveEntryActualFloor = [:]
+                        self.curvePeakTempSinceEntryC = nil
+                        self.hotFloorLatched = false
+                        self.lastAppliedCurvePercent = nil
+                        self.forceCurveReapply = false
+                        self.allowEarlyCoolRelease = false
+                        self.errorMessage = nil
+                    } else {
+                        self.overriddenFanIDs = stillOwnedIDs
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: false, explicitIDs: Array(stillOwnedIDs).sorted())
+                    }
+                    return
+                }
+
+                // 3. Require complete telemetry for all visible channels before continuing active override control.
                 let allOwnedPresent = self.overriddenFanIDs.isSubset(of: Set(list.map(\.id)))
                 let validOverrideTelemetry = validTelemetry && allOwnedPresent && list.allSatisfy { $0.target?.isFinite == true }
                 guard validOverrideTelemetry, let freshSample else {
                     self.lastCurveTempC = nil
                     self.safetyTripped = true
                     self.safetyTripCause = .missingSensor
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: ownedIDsList)
                     self.errorMessage = tr("Mất dữ liệu cảm biến nhiệt độ hoặc quạt: đang trả quạt về Hệ thống.",
                                            "Missing temperature or fan sensor data: restoring automatic control.")
                     return
@@ -1061,34 +1311,17 @@ public final class FanManager: ObservableObject {
                     self.lastCurveTempC = srcTemp
                 }
 
-                // Emergency over-temperature (>= 105°C) always yields immediately to macOS System and latches until < 80°C.
-                if freshSample.peak >= FanControlCore.highSpeedMaxSafeTempC {
-                    self.safetyTripped = true
-                    self.safetyTripCause = .overheating
-                    self.emergencyOverheatLatch = true
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
-                    self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
-                                           "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.highSpeedMaxSafeTempC))°C): restoring automatic control.")
-                    return
-                }
-
-                // Evaluate external mutation ONLY on already-owned channels FIRST so simultaneous new-fan discovery cannot mask external drift (#629),
-                // then reconcile newly discovered unowned fans without disabling Curve (#605).
-                let ownedChannels = list.filter { self.appliedTargets[$0.id] != nil }
-                let ownedReverted = ownedChannels.contains { $0.manual != true }
-                let ownedMutated = ownedChannels.contains { ch in
-                    guard let applied = self.appliedTargets[ch.id], let hwTarget = ch.target, hwTarget.isFinite else { return false }
-                    return abs(Int(hwTarget.rounded()) - applied) > 5
-                }
-                if ownedReverted || ownedMutated {
-                    self.autoCurveEnabled = false
-                    self.safetyTripped = false
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: false)
-                    return
-                }
+                // 4. Reconcile newly discovered unowned fans without touching them (#605, #672).
                 let hasNewUnownedFan = list.contains { self.appliedTargets[$0.id] == nil }
                 if hasNewUnownedFan {
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                    let unownedManual = list.contains { self.appliedTargets[$0.id] == nil && $0.manual == true }
+                    if unownedManual {
+                        self.autoCurveEnabled = false
+                        self.pendingManualLatchClear = false
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: false, explicitIDs: ownedIDsList)
+                    } else {
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: ownedIDsList)
+                    }
                     return
                 }
 
@@ -1115,7 +1348,7 @@ public final class FanManager: ObservableObject {
                     self.allowEarlyCoolRelease = false
                     if canReleaseToSystem {
                         self.forceCurveReapply = false
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                         return
                     }
 
@@ -1195,7 +1428,7 @@ public final class FanManager: ObservableObject {
                     if freshSample.peak >= FanControlCore.lowSpeedMaxSafeTempC && !liveMeetsHotFloor {
                         self.safetyTripped = true
                         self.safetyTripCause = .overheating
-                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true)
+                        self.selectSystemInternal(userInitiated: false, keepCurveMode: true, explicitIDs: ownedIDsList)
                         self.errorMessage = tr("Nhiệt độ đỉnh \(Int(freshSample.peak.rounded()))°C vượt ngưỡng an toàn (\(Int(FanControlCore.lowSpeedMaxSafeTempC))°C): đang trả quạt về Hệ thống.",
                                                "Peak temperature \(Int(freshSample.peak.rounded()))°C exceeded safety limit (\(Int(FanControlCore.lowSpeedMaxSafeTempC))°C): restoring automatic control.")
                         return
@@ -1213,13 +1446,17 @@ public final class FanManager: ObservableObject {
                 if case let .unsafeTemperature(peak, limit) = verdict {
                     self.safetyTripped = true
                     self.safetyTripCause = .overheating
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                    if peak >= FanControlCore.highSpeedMaxSafeTempC || limit >= FanControlCore.highSpeedMaxSafeTempC {
+                        self.emergencyOverheatLatch = true
+                        self.pendingManualLatchClear = false
+                    }
+                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: ownedIDsList)
                     self.errorMessage = tr("Nhiệt độ đỉnh \(Int(peak.rounded()))°C vượt ngưỡng an toàn (\(Int(limit))°C): đang trả quạt về Hệ thống.",
                                            "Peak temperature \(Int(peak.rounded()))°C exceeded safety limit (\(Int(limit))°C): restoring automatic control.")
                 } else if verdict == .missingSensor {
                     self.safetyTripped = true
                     self.safetyTripCause = .missingSensor
-                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve)
+                    self.selectSystemInternal(userInitiated: false, keepCurveMode: self.mode == .curve, explicitIDs: ownedIDsList)
                     self.errorMessage = tr("Mất dữ liệu cảm biến nhiệt độ hoặc quạt: đang trả quạt về Hệ thống.",
                                            "Missing temperature or fan sensor data: restoring automatic control.")
                 } else if freshSample.peak < FanControlCore.recoveryTempC && self.safetyTripped {
@@ -1244,21 +1481,18 @@ public final class FanManager: ObservableObject {
         hotFloorLatched = false
         lastAppliedCurvePercent = nil
         allowEarlyCoolRelease = false
+        waitingSensorUnavailable = false
+        pendingManualLatchClear = false
+        hasTransientSafetyWarning = false
+        transientSafetyWarningMessage = nil
         appliedTargets = [:]
         pollTimer?.invalidate(); pollTimer = nil
         let core = self.core
-        let ownedIDs = overriddenFanIDs
-        let hadHelper = isHelperReady || wasHelperReady
-        let knownIDs = Array(ownedIDs.union(channels.map(\.id))).sorted()
+        let ownedIDs = Array(overriddenFanIDs).sorted()
         let result: (confirmed: Bool, skipped: Bool) = queue.sync {
-            let ids = Array(Set(knownIDs + core.hardware.channels().map(\.id))).sorted()
-            if ownedIDs.isEmpty && !hadHelper && !core.hardware.isHelperBinaryPresent {
-                return (true, true)
-            }
-            if ownedIDs.isEmpty && core.hardware.helperVersion() < PrivilegedHelper.requiredFanVersion {
-                return (true, true)
-            }
-            return (core.restore(fans: ids), false)
+            // Only restore fans HyperMac actually owned/claimed; never wipe unowned external fans on sleep/quit (#658, #667).
+            guard !ownedIDs.isEmpty else { return (true, true) }
+            return (core.restore(fans: ownedIDs), false)
         }
         isBusy = false; targetRPM = 0
         if result.skipped { mode = .system; return }
@@ -1271,8 +1505,11 @@ public final class FanManager: ObservableObject {
     }
 
     @objc private func willSleep() {
-        expectedRestoreFanIDs.formUnion(channels.map(\.id))
-        expectedRestoreFanIDs.formUnion(overriddenFanIDs)
+        cancelPending()
+        skipNextWakeRestore = overriddenFanIDs.isEmpty && !pendingStartupRestore && expectedRestoreFanIDs.isEmpty
+        if !skipNextWakeRestore {
+            expectedRestoreFanIDs.formUnion(overriddenFanIDs.isEmpty ? channels.map(\.id) : Array(overriddenFanIDs))
+        }
         isSleeping = true
         stopAndRestoreSync()
     }
@@ -1283,14 +1520,21 @@ public final class FanManager: ObservableObject {
             // Reload persisted Theo nhiệt preference using the startup default (true on fresh install) so temporary High/Medium resumes after wake (#578, #624).
             autoCurveEnabled = FanCurveProfile.loadAutoCurveEnabled(from: defaults, defaultValue: defaultAutoCurveOnStart)
         }
-        expectedRestoreFanIDs.formUnion(channels.map(\.id))
-        confirmedAutoFanIDs = []
-        pendingStartupRestore = true
-        if wasHelperReady || core.hardware.isHelperBinaryPresent {
-            helperProbeRetriesRemaining = 5
-            helperProbeRetryAt = 0
+        let shouldRestore = !skipNextWakeRestore
+        skipNextWakeRestore = false
+        if shouldRestore {
+            expectedRestoreFanIDs.formUnion(channels.map(\.id))
+            confirmedAutoFanIDs = []
+            pendingStartupRestore = true
+            if wasHelperReady || core.hardware.isHelperBinaryPresent {
+                helperProbeRetriesRemaining = 5
+                helperProbeRetryAt = 0
+            }
+            refreshHardware(restore: true)
+        } else {
+            // HyperMac owned zero fans before sleep (e.g. yielded to external controller): refresh without overwriting external fans (#674).
+            refreshHardware(restore: false)
         }
-        refreshHardware(restore: true)
     }
 
     nonisolated static func parseFloat(_ text: String) -> Double {

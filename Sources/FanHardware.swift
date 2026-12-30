@@ -155,11 +155,26 @@ final class SMCFanHardware: FanHardware, @unchecked Sendable {
             let baseline = savedNaturalMin(for: id, liveMin: liveMin, maxRPM: maxVal)
             return abs(liveMin - baseline) <= 5
         }
+        guard modesOK else { return false }
+        // When confirming a subset restore while another fan reads non-nil F*Md != 0 (external controller),
+        // global Ftst=1 is legitimately held by that external fan (#604, #681).
+        if let rawCount = smc.readKeyBytes("FNum")?.first {
+            let totalFans = min(Int(rawCount), 4)
+            let fanSet = Set(fans)
+            let otherFanExternallyManual = (0..<totalFans).contains { otherID in
+                guard !fanSet.contains(otherID), usesModeKey(for: otherID) else { return false }
+                guard let otherMode = smc.readKeyBytes("F\(otherID)Md")?.first else { return false }
+                return otherMode != 0
+            }
+            if otherFanExternallyManual {
+                return true
+            }
+        }
         let requiresFtst = capLock.withLock { knownHasFtst }
         let test = smc.readKeyBytes("Ftst")?.first
         if requiresFtst {
-            return modesOK && test == 0
+            return test == 0
         }
-        return modesOK && (test == nil || test == 0)
+        return test == nil || test == 0
     }
 }

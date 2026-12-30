@@ -114,11 +114,12 @@ enum FanOperationResult: Equatable {
     case applied(targets: [Int: Int])
     case automatic
     case restoredAfterFailure(fan: Int?, reason: FanWriteFailure)
-    case unconfirmed
+    case unconfirmed(unrestoredIDs: [Int])
     case missingSensor
-    case missingSensorUnconfirmed
-    case unsafeTemperature
-    case unsafeTemperatureUnconfirmed
+    case missingSensorUnconfirmed(unrestoredIDs: [Int])
+    case unsafeTemperature(isEmergency: Bool)
+    case unsafeTemperatureUnconfirmed(isEmergency: Bool, unrestoredIDs: [Int])
+    case externalTakeoverUnconfirmed(unrestoredIDs: [Int])
     case superseded
 }
 
@@ -135,6 +136,8 @@ final class FanControlCore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var generation: UInt64 = 0
+    private var claimedFanIDs: Set<Int> = []
+    private var observedEmergencyOverheat = false
     let hardware: any FanHardware
     private let attempts: Int
     private let pause: @Sendable () -> Void
@@ -143,8 +146,37 @@ final class FanControlCore: @unchecked Sendable {
          pause: @escaping @Sendable () -> Void = { Thread.sleep(forTimeInterval: 0.1) }) {
         self.hardware = hardware; self.attempts = attempts; self.pause = pause
     }
-    func begin() -> UInt64 { lock.lock(); defer { lock.unlock() }; generation &+= 1; return generation }
+    func begin() -> UInt64 { beginTransition().token }
+    func beginTransition() -> (token: UInt64, previousClaimedIDs: Set<Int>, observedEmergency: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        generation &+= 1
+        let prev = claimedFanIDs
+        claimedFanIDs = []
+        let emergency = observedEmergencyOverheat
+        observedEmergencyOverheat = false
+        return (generation, prev, emergency)
+    }
     func isCurrent(_ token: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return token == generation }
+    func claimFanIfCurrent(_ fanID: Int, token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard token == generation else { return false }
+        claimedFanIDs.insert(fanID)
+        return true
+    }
+    func clearClaimedIfCurrent(_ token: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if token == generation { claimedFanIDs = [] }
+    }
+    func recordEmergencyOverheat() {
+        lock.lock(); defer { lock.unlock() }
+        observedEmergencyOverheat = true
+    }
+    func consumeObservedEmergencyOverheat() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let value = observedEmergencyOverheat
+        observedEmergencyOverheat = false
+        return value
+    }
 
     /// Single thermal-safety rule shared by `apply()`, `poll()`, and `evaluateCurveNow()`.
     /// - Requires fresh `sample` and valid live `channels` (`hasValidRange`, finite `actual`, non-nil `manual`)
@@ -171,14 +203,14 @@ final class FanControlCore: @unchecked Sendable {
         guard let sample, sample.isFresh(at: now) else {
             return .missingSensor
         }
+        if sample.peak >= highSpeedMaxSafeTempC {
+            return .unsafeTemperature(peak: sample.peak, limit: highSpeedMaxSafeTempC)
+        }
         guard targets.count == channels.count, !channels.isEmpty else {
             return .missingSensor
         }
         guard channels.allSatisfy({ $0.hasValidRange && ($0.actual?.isFinite == true) && $0.manual != nil }) else {
             return .missingSensor
-        }
-        if sample.peak >= highSpeedMaxSafeTempC {
-            return .unsafeTemperature(peak: sample.peak, limit: highSpeedMaxSafeTempC)
         }
         if sample.peak < lowSpeedMaxSafeTempC {
             return .safe
@@ -254,59 +286,88 @@ final class FanControlCore: @unchecked Sendable {
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
         let ids = Array(Set((rollbackIDs ?? []) + channels.map(\.id))).sorted()
+        var writtenIDs: [Int] = []
+        func align(_ raw: [FanChannel], to reference: [FanChannel]) -> [FanChannel]? {
+            guard raw.count == reference.count else { return nil }
+            let byID = Dictionary(uniqueKeysWithValues: raw.map { ($0.id, $0) })
+            guard byID.count == reference.count else { return nil }
+            var ordered: [FanChannel] = []
+            ordered.reserveCapacity(reference.count)
+            for ref in reference {
+                guard let ch = byID[ref.id], ch.hasValidRange else { return nil }
+                ordered.append(ch)
+            }
+            return ordered
+        }
         func fail(verdict: FanThermalSafetyVerdict? = nil, fan: Int? = nil, reason: FanWriteFailure = .range) -> FanOperationResult {
-            let restored = restore(fans: ids)
+            var isEmergency = false
+            if case let .unsafeTemperature(peak, limit) = verdict {
+                isEmergency = peak >= Self.highSpeedMaxSafeTempC || limit >= Self.highSpeedMaxSafeTempC
+                if isEmergency { recordEmergencyOverheat() }
+            }
+            let rollbackTargets = floorToLiveActual ? writtenIDs : ids
+            let restored = restore(fans: rollbackTargets)
+            if restored { clearClaimedIfCurrent(token) }
             if !isCurrent(token) { return .superseded }
             if let verdict {
                 switch verdict {
                 case .missingSensor:
-                    return restored ? .missingSensor : .missingSensorUnconfirmed
+                    return restored ? .missingSensor : .missingSensorUnconfirmed(unrestoredIDs: rollbackTargets)
                 case .unsafeTemperature:
-                    return restored ? .unsafeTemperature : .unsafeTemperatureUnconfirmed
+                    return restored
+                        ? .unsafeTemperature(isEmergency: isEmergency)
+                        : .unsafeTemperatureUnconfirmed(isEmergency: isEmergency, unrestoredIDs: rollbackTargets)
                 case .safe:
                     break
                 }
             }
-            return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed
+            return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed(unrestoredIDs: rollbackTargets)
         }
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange), target.isValid else { return fail() }
 
         // Read live hardware channels strictly (fail-closed on empty/invalid live telemetry).
-        let liveInitial = hardware.channels()
-        guard liveInitial.count == channels.count,
-              Set(liveInitial.map(\.id)) == Set(channels.map(\.id)),
-              liveInitial.allSatisfy(\.hasValidRange) else {
+        let liveInitialRaw = hardware.channels()
+        guard let liveInitial = align(liveInitialRaw, to: channels) else {
             return fail(verdict: .missingSensor)
         }
         guard var targets = target.resolveTargets(for: liveInitial) else {
             return fail(verdict: .missingSensor)
         }
 
-        var wroteAnyFan = false
         var raisedByActual: [Int: Int] = [:]
         var activatedHotFloor = false
         for idx in liveInitial.indices {
             let channel = liveInitial[idx]
             guard isCurrent(token) else {
-                if wroteAnyFan { _ = restore(fans: ids) }
+                if !writtenIDs.isEmpty { _ = restore(fans: floorToLiveActual ? writtenIDs : ids) }
                 return .superseded
             }
             // Refresh live temperature and fan telemetry immediately before EVERY write (including Fan 0).
             let stepSample = hardware.temperature()
-            let stepChannels = hardware.channels()
+            let stepChannelsRaw = hardware.channels()
             let now = ProcessInfo.processInfo.systemUptime
-            guard stepChannels.count == liveInitial.count,
-                  Set(stepChannels.map(\.id)) == Set(liveInitial.map(\.id)),
-                  stepChannels.allSatisfy(\.hasValidRange) else {
+            let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
+            // Check fresh >= 105°C emergency limit FIRST before channel or 80% hot-floor checks (#659, #666, #689).
+            if let freshStepSample, freshStepSample.peak >= Self.highSpeedMaxSafeTempC {
+                return fail(verdict: .unsafeTemperature(peak: freshStepSample.peak, limit: Self.highSpeedMaxSafeTempC))
+            }
+            guard let stepChannels = align(stepChannelsRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
             }
-            // If taking over automatic fans from macOS and an external controller took manual control before our first write, yield cleanly without overwriting (#623).
-            if !wroteAnyFan && floorToLiveActual && stepChannels.contains(where: { $0.manual == true }) {
-                return .automatic
+            // Single per-channel external-controller ownership boundary for System -> Curve takeover (#604, #623, #645):
+            // before writing channel idx, check ALL remaining unwritten channels and roll back ONLY writtenIDs.
+            if floorToLiveActual && stepChannels[idx...].contains(where: { $0.manual == true }) {
+                guard !writtenIDs.isEmpty else {
+                    clearClaimedIfCurrent(token)
+                    return .automatic
+                }
+                let restored = restore(fans: writtenIDs)
+                if restored { clearClaimedIfCurrent(token) }
+                if !isCurrent(token) { return .superseded }
+                return restored ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: writtenIDs)
             }
-            // For Auto-Boost, gate hot floor on a fresh sample (#520), record live actual entry floor independently
+            // For Curve/Auto-Boost, gate hot floor on a fresh sample (#520), record live actual entry floor independently
             // of temporary 80% hot floor (#487/#497/#521/#529), and preserve faster manual targets on hot jump (#530).
-            let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
             let applyHotBoostFloor = enforceHotBoostFloor && (freshStepSample?.peak ?? 0) >= Self.lowSpeedMaxSafeTempC
             if applyHotBoostFloor {
                 activatedHotFloor = true
@@ -361,12 +422,12 @@ final class FanControlCore: @unchecked Sendable {
                 isWriteCheck: true
             )
             guard remainingVerdict == .safe else { return fail(verdict: remainingVerdict) }
-            // Recheck cancellation token immediately before issuing privileged helper write (#454).
-            guard isCurrent(token) else {
-                if wroteAnyFan { _ = restore(fans: ids) }
+            // Atomically check cancellation token and register fan ownership before privileged write (#454, #680, #687).
+            guard claimFanIfCurrent(channel.id, token: token) else {
+                if !writtenIDs.isEmpty { _ = restore(fans: floorToLiveActual ? writtenIDs : ids) }
                 return .superseded
             }
-            wroteAnyFan = true
+            writtenIDs.append(channel.id)
             if case let .failure(reason) = hardware.setRPM(targets[idx], fan: channel.id) {
                 return fail(fan: channel.id, reason: reason)
             }
@@ -375,20 +436,23 @@ final class FanControlCore: @unchecked Sendable {
         var unverifiedFan: Int?
         for attempt in 0..<attempts {
             guard isCurrent(token) else {
-                _ = restore(fans: ids)
+                _ = restore(fans: floorToLiveActual ? writtenIDs : ids)
                 return .superseded
             }
-            let actual = hardware.channels()
-            guard actual.count == liveInitial.count,
-                  Set(actual.map(\.id)) == Set(liveInitial.map(\.id)),
-                  actual.allSatisfy(\.hasValidRange) else {
+            let verifySample = hardware.temperature()
+            let verifyNow = ProcessInfo.processInfo.systemUptime
+            if let verifySample, verifySample.isFresh(at: verifyNow), verifySample.peak >= Self.highSpeedMaxSafeTempC {
+                return fail(verdict: .unsafeTemperature(peak: verifySample.peak, limit: Self.highSpeedMaxSafeTempC))
+            }
+            let actualRaw = hardware.channels()
+            guard let actual = align(actualRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
             }
-            let verifySample = hardware.temperature()
             let verifyVerdict = Self.evaluateThermalSafety(
                 sample: verifySample,
                 targets: targets,
                 channels: actual,
+                now: verifyNow,
                 isWriteCheck: false
             )
             guard verifyVerdict == .safe else { return fail(verdict: verifyVerdict) }
@@ -402,13 +466,12 @@ final class FanControlCore: @unchecked Sendable {
                     }
                 }
             }
-            unverifiedFan = zip(liveInitial, targets).first { channel, targetRPM in
-                !actual.contains { $0.id == channel.id && $0.manual == true &&
-                    $0.target.map { abs($0 - Double(targetRPM)) <= 5 } == true }
+            unverifiedFan = zip(actual, targets).first { ch, targetRPM in
+                !(ch.manual == true && ch.target.map { abs($0 - Double(targetRPM)) <= 5 } == true)
             }?.0.id
             if unverifiedFan == nil {
                 guard isCurrent(token) else {
-                    _ = restore(fans: ids)
+                    _ = restore(fans: floorToLiveActual ? writtenIDs : ids)
                     return .superseded
                 }
                 var appliedMap: [Int: Int] = [:]

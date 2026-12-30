@@ -77,11 +77,15 @@ struct FanHelperTests {
         try mockScript.write(to: mock, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mock.path)
         for key in ["F0Md", "F1Md"] {
-            let initial = args.first == "fan-auto" ? "1" : "0"
+            let initial = environment["INITIAL_\(key)"] ?? (args.first == "fan-auto" ? "1" : "0")
             try initial.write(to: dir.appendingPathComponent(key), atomically: true, encoding: .utf8)
         }
+        if environment["F1MD_FAILED"] == "1" {
+            try "".write(to: dir.appendingPathComponent("F1Md.failed"), atomically: true, encoding: .utf8)
+        }
         if environment["HAS_FTST"] == "1" {
-            try "0".write(to: dir.appendingPathComponent("Ftst"), atomically: true, encoding: .utf8)
+            let initFtst = environment["INITIAL_FTST"] ?? "0"
+            try initFtst.write(to: dir.appendingPathComponent("Ftst"), atomically: true, encoding: .utf8)
             if let delayReads = environment["FTST_CLEAR_DELAY_READS"] {
                 try delayReads.write(to: dir.appendingPathComponent("Ftst.delay"), atomically: true, encoding: .utf8)
             }
@@ -190,9 +194,40 @@ struct FanHelperTests {
             #expect(result.0 == 4)
             #expect(result.1.contains("FAN_SET_ERROR 0 mode_read"))
             #expect(result.1.contains(persistent ? "NOT confirmed" : "automatic control restored"))
-            #expect(result.2.split(separator: "\n") == ["F0Md:01", "F0Md:00", "F1Md:00"])
+            #expect(result.2.split(separator: "\n") == ["F0Md:01", "F0Md:00"])
             #expect(result.3 == ["0", "0"])
         }
+    }
+
+    @Test func singleFanAutoAndFailedSetPreserveExternalFanAndFtst() throws {
+        // 1. fan-auto 0 while external controller holds F1Md=1 and Ftst=1: restores F0Md only, preserves F1Md=1 and Ftst=1 (#652, #657, #664)
+        let autoRes = try run(["fan-auto", "0"], environment: [
+            "HAS_FTST": "1", "INITIAL_FTST": "1", "INITIAL_F0Md": "1", "INITIAL_F1Md": "1"
+        ])
+        #expect(autoRes.0 == 0 && autoRes.1.contains("FAN_AUTO_OK"))
+        #expect(autoRes.3 == ["0", "1"])
+        #expect(!autoRes.2.contains("F1Md:00"))
+        #expect(!autoRes.2.contains("Ftst:00"))
+
+        // 2. Failed fan-set 0 while external controller holds F1Md=1 and Ftst=1: rolls back F0Md only, never touches F1Md or clears Ftst
+        let setFail = try run(["fan-set", "0", "3500"], environment: [
+            "HAS_FTST": "1", "INITIAL_FTST": "1", "INITIAL_F0Md": "0", "INITIAL_F1Md": "1",
+            "FAIL_TARGET": "F0Tg"
+        ])
+        #expect(setFail.0 == 4)
+        #expect(setFail.1.contains("FAN_SET_ERROR 0 target_write"))
+        #expect(setFail.1.contains("automatic control restored"))
+        #expect(setFail.3 == ["0", "1"])
+        #expect(!setFail.2.contains("F1Md:00"))
+        #expect(!setFail.2.contains("Ftst:00"))
+
+        // 3. Transient unreadable F1Md fails closed in all_fans_auto() and does NOT clear Ftst=00 (#681)
+        let unreadable = try run(["fan-auto", "0"], environment: [
+            "HAS_FTST": "1", "INITIAL_FTST": "1", "INITIAL_F0Md": "1", "INITIAL_F1Md": "1",
+            "F1MD_FAILED": "1"
+        ])
+        #expect(unreadable.0 == 0 && unreadable.1.contains("FAN_AUTO_OK"))
+        #expect(!unreadable.2.contains("Ftst:00"))
     }
 
     @Test func delayedFtstClearingConfirmsAutoOnAppleSilicon() throws {
