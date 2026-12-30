@@ -132,10 +132,10 @@ public class PermissionsManager: ObservableObject {
             self.hasScreenCapture = screenTrusted
         }
 
-        // 3. SMC Helper (Khóa sạc 80% & Điều khiển quạt — dùng chuẩn v7 khi máy có quạt #726)
+        // 3. SMC Helper (Khóa sạc 80% & Điều khiển quạt — dùng chuẩn v7 khi máy có quạt #726, #748)
         let hasFans = FanManager.shared.fanCount > 0
         let smcInstalled = hasFans
-            ? (BatteryManager.shared.isHelperInstalled && FanManager.shared.isHelperReady)
+            ? (BatteryManager.shared.helperVersion >= PrivilegedHelper.requiredFanVersion && FanManager.shared.isHelperReady)
             : BatteryManager.shared.isHelperInstalled
         if self.hasSMCHelper != smcInstalled {
             self.hasSMCHelper = smcInstalled
@@ -166,9 +166,11 @@ public class PermissionsManager: ObservableObject {
         guard !isProbing else { return }
         self.isProbing = true
         BatteryManager.shared.checkHelperStatus { [weak self] _ in
-            self?.refreshStatus()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                self?.isProbing = false
+            FanManager.shared.checkHelper { [weak self] in
+                self?.refreshStatus()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    self?.isProbing = false
+                }
             }
         }
     }
@@ -191,9 +193,10 @@ public class PermissionsManager: ObservableObject {
     }
 
     public func installSMCHelper() {
-        BatteryManager.shared.installHelper { [weak self] _ in
-            FanManager.shared.checkHelper()
-            self?.refreshStatus()
+        BatteryManager.shared.installHelper(enableBatteryProtection: false) { [weak self] _ in
+            FanManager.shared.checkHelper { [weak self] in
+                self?.refreshStatus()
+            }
         }
     }
 

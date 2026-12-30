@@ -100,6 +100,42 @@ struct ProFeaturesTests {
         let loaded = FanCurveProfile.load(from: defaults)
         #expect(loaded.systemWhenCool == false)
         #expect(loaded.nodes.map(\.tempC) == [99, 100, 101, 102])
+
+        // Legacy v1 migration: custom >= 85°C curve migrates cleanly, while legacy 45°C curve upgrades to >85°C default (#745, #756)
+        let migSuite = "com.opensource.hypermac.tests.curve.mig.\(UUID().uuidString)"
+        let migDefaults = UserDefaults(suiteName: migSuite)!
+        defer { migDefaults.removePersistentDomain(forName: migSuite) }
+        let customV1 = FanCurveProfile(
+            source: .cpuPeak,
+            nodes: [
+                FanCurveNode(tempC: 85, speedPercent: 80),
+                FanCurveNode(tempC: 90, speedPercent: 85),
+                FanCurveNode(tempC: 95, speedPercent: 95),
+                FanCurveNode(tempC: 100, speedPercent: 100),
+            ],
+            systemWhenCool: true
+        )
+        migDefaults.set(try? JSONEncoder().encode(customV1), forKey: FanCurveProfile.legacyStorageKey)
+        let migratedCustom = FanCurveProfile.load(from: migDefaults)
+        #expect(migratedCustom.source == .cpuPeak)
+        #expect(migratedCustom.startTempC == 85)
+        #expect(migratedCustom.targetPercent(forTempC: 88) >= 80)
+
+        let oldLowV1 = FanCurveProfile(
+            source: .cpuAverage,
+            nodes: [
+                FanCurveNode(tempC: 45, speedPercent: 25),
+                FanCurveNode(tempC: 65, speedPercent: 45),
+                FanCurveNode(tempC: 78, speedPercent: 75),
+                FanCurveNode(tempC: 86, speedPercent: 100),
+            ],
+            systemWhenCool: false
+        )
+        migDefaults.set(try? JSONEncoder().encode(oldLowV1), forKey: FanCurveProfile.legacyStorageKey)
+        let upgradedDefault = FanCurveProfile.load(from: migDefaults)
+        #expect(upgradedDefault.source == .hotspot)
+        #expect(upgradedDefault.startTempC == 85)
+        #expect(upgradedDefault.systemWhenCool == true)
     }
 
     @Test func fanCurveHysteresisPreventsChatter() {

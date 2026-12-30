@@ -196,16 +196,30 @@ public struct FanCurveProfile: Codable, Equatable, Sendable {
         return abs(desiredPercent - currentPercent) >= minDelta
     }
 
+    public static let legacyStorageKey = "hypermac.fan.curve.profile.v1"
+
     public static func load(from defaults: UserDefaults = .standard) -> FanCurveProfile {
-        guard let data = defaults.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(FanCurveProfile.self, from: data) else {
-            return .defaultProfile
+        if let data = defaults.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode(FanCurveProfile.self, from: data) {
+            return FanCurveProfile(
+                source: decoded.source,
+                nodes: decoded.nodes,
+                systemWhenCool: decoded.systemWhenCool
+            )
         }
-        return FanCurveProfile(
-            source: decoded.source,
-            nodes: decoded.nodes,
-            systemWhenCool: decoded.systemWhenCool
-        )
+        // Migrate compatible customized v1 profiles (startTempC >= 85°C) while upgrading old 45°C-start defaults to the new >85°C profile (#745, #756).
+        if let legacyData = defaults.data(forKey: legacyStorageKey),
+           let legacy = try? JSONDecoder().decode(FanCurveProfile.self, from: legacyData) {
+            let migrated = FanCurveProfile(
+                source: legacy.source,
+                nodes: legacy.nodes,
+                systemWhenCool: legacy.systemWhenCool
+            )
+            if migrated.startTempC >= 85.0 {
+                return migrated
+            }
+        }
+        return .defaultProfile
     }
 
     public func save(to defaults: UserDefaults = .standard) {

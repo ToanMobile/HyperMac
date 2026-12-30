@@ -376,7 +376,8 @@ struct FanControlCardView: View {
             Label(msg, systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: FS.caption))
                 .foregroundStyle(.orange)
-        } else if !fan.isHelperReady {
+        }
+        if !fan.isHelperReady {
             Button {
                 fan.installHelperIfNeeded()
             } label: {
@@ -387,7 +388,7 @@ struct FanControlCardView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Color.accentColor)
-        } else if fan.safetyTripped {
+        } else if fan.errorMessage == nil && fan.safetyTripped {
             if fan.safetyTripCause == .missingSensor {
                 Label(tr("Thiếu dữ liệu cảm biến: quạt do hệ thống điều khiển.", "Sensor unavailable: fan under system control."),
                       systemImage: "exclamationmark.triangle.fill")
