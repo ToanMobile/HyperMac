@@ -246,13 +246,19 @@ final class FanControlCore: @unchecked Sendable {
     /// can make the first per-fan helper call see `Ftst=1`, and `Ftst` takes ~0.5–0.6s to settle
     /// to `0` after all fans return to automatic mode.
     func restore(fans: [Int]) -> Bool {
-        guard !fans.isEmpty else { return true }
+        restoreUnconfirmed(fans: fans).isEmpty
+    }
+
+    /// Returns the subset of `fans` whose individual automatic control could not be confirmed (`[]` = all confirmed #701).
+    func restoreUnconfirmed(fans: [Int]) -> [Int] {
+        guard !fans.isEmpty else { return [] }
         for id in fans { _ = hardware.restoreAuto(fan: id) }
         for attempt in 0..<attempts {
-            if hardware.autoIsConfirmed(fans: fans) { return true }
+            if hardware.autoIsConfirmed(fans: fans) { return [] }
             if attempt + 1 < attempts { pause() }
         }
-        return false
+        let stillUnconfirmed = fans.filter { !hardware.autoIsConfirmed(fans: [$0]) }
+        return stillUnconfirmed.isEmpty ? fans : stillUnconfirmed
     }
 
     func apply(
@@ -282,6 +288,7 @@ final class FanControlCore: @unchecked Sendable {
         rollbackIDs: [Int]? = nil,
         floorToLiveActual: Bool = false,
         enforceHotBoostFloor: Bool = false,
+        expectedOwnedTargets: [Int: Int]? = nil,
         onBoostAdjustments: (@Sendable ([Int: Int], Bool) -> Void)? = nil
     ) -> FanOperationResult {
         guard isCurrent(token) else { return .superseded }
@@ -299,29 +306,44 @@ final class FanControlCore: @unchecked Sendable {
             }
             return ordered
         }
-        func fail(verdict: FanThermalSafetyVerdict? = nil, fan: Int? = nil, reason: FanWriteFailure = .range) -> FanOperationResult {
+        func externallyMutatedIDs(in live: [FanChannel], unwrittenFrom startIdx: Int) -> Set<Int> {
+            guard let expected = expectedOwnedTargets else { return [] }
+            var mutated: Set<Int> = []
+            for ch in live[startIdx...] {
+                guard let exp = expected[ch.id] else { continue }
+                if ch.manual == false {
+                    mutated.insert(ch.id)
+                } else if let hwT = ch.target, hwT.isFinite, abs(Int(hwT.rounded()) - exp) > 5 {
+                    mutated.insert(ch.id)
+                }
+            }
+            return mutated
+        }
+        func fail(verdict: FanThermalSafetyVerdict? = nil, fan: Int? = nil, reason: FanWriteFailure = .range, excludeIDs: Set<Int> = []) -> FanOperationResult {
             var isEmergency = false
             if case let .unsafeTemperature(peak, limit) = verdict {
                 isEmergency = peak >= Self.highSpeedMaxSafeTempC || limit >= Self.highSpeedMaxSafeTempC
                 if isEmergency { recordEmergencyOverheat() }
             }
-            let rollbackTargets = floorToLiveActual ? writtenIDs : ids
-            let restored = restore(fans: rollbackTargets)
+            let baseRollback = floorToLiveActual ? writtenIDs : ids
+            let rollbackTargets = excludeIDs.isEmpty ? baseRollback : baseRollback.filter { !excludeIDs.contains($0) }
+            let unconfirmed = restoreUnconfirmed(fans: rollbackTargets)
+            let restored = unconfirmed.isEmpty
             if restored { clearClaimedIfCurrent(token) }
             if !isCurrent(token) { return .superseded }
             if let verdict {
                 switch verdict {
                 case .missingSensor:
-                    return restored ? .missingSensor : .missingSensorUnconfirmed(unrestoredIDs: rollbackTargets)
+                    return restored ? .missingSensor : .missingSensorUnconfirmed(unrestoredIDs: unconfirmed)
                 case .unsafeTemperature:
                     return restored
                         ? .unsafeTemperature(isEmergency: isEmergency)
-                        : .unsafeTemperatureUnconfirmed(isEmergency: isEmergency, unrestoredIDs: rollbackTargets)
+                        : .unsafeTemperatureUnconfirmed(isEmergency: isEmergency, unrestoredIDs: unconfirmed)
                 case .safe:
                     break
                 }
             }
-            return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed(unrestoredIDs: rollbackTargets)
+            return restored ? .restoredAfterFailure(fan: fan, reason: reason) : .unconfirmed(unrestoredIDs: unconfirmed)
         }
         guard !channels.isEmpty, channels.allSatisfy(\.hasValidRange), target.isValid else { return fail() }
 
@@ -349,7 +371,8 @@ final class FanControlCore: @unchecked Sendable {
             let freshStepSample = (stepSample?.isFresh(at: now) == true) ? stepSample : nil
             // Check fresh >= 105°C emergency limit FIRST before channel or 80% hot-floor checks (#659, #666, #689).
             if let freshStepSample, freshStepSample.peak >= Self.highSpeedMaxSafeTempC {
-                return fail(verdict: .unsafeTemperature(peak: freshStepSample.peak, limit: Self.highSpeedMaxSafeTempC))
+                let mutated = align(stepChannelsRaw, to: liveInitial).map { externallyMutatedIDs(in: $0, unwrittenFrom: idx) } ?? []
+                return fail(verdict: .unsafeTemperature(peak: freshStepSample.peak, limit: Self.highSpeedMaxSafeTempC), excludeIDs: mutated)
             }
             guard let stepChannels = align(stepChannelsRaw, to: liveInitial) else {
                 return fail(verdict: .missingSensor)
@@ -361,10 +384,24 @@ final class FanControlCore: @unchecked Sendable {
                     clearClaimedIfCurrent(token)
                     return .automatic
                 }
-                let restored = restore(fans: writtenIDs)
-                if restored { clearClaimedIfCurrent(token) }
+                let unconfirmed = restoreUnconfirmed(fans: writtenIDs)
+                if unconfirmed.isEmpty { clearClaimedIfCurrent(token) }
                 if !isCurrent(token) { return .superseded }
-                return restored ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: writtenIDs)
+                return unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: unconfirmed)
+            }
+            // Single per-channel external-controller ownership boundary for engaged Curve adjustments (#695):
+            // revalidate unwritten previously-owned channels against expected targets and never overwrite or roll back externally changed fans.
+            let mutatedUnwritten = externallyMutatedIDs(in: stepChannels, unwrittenFrom: idx)
+            if !mutatedUnwritten.isEmpty {
+                let stillOwned = ids.filter { !mutatedUnwritten.contains($0) }
+                guard !stillOwned.isEmpty else {
+                    clearClaimedIfCurrent(token)
+                    return .automatic
+                }
+                let unconfirmed = restoreUnconfirmed(fans: stillOwned)
+                if unconfirmed.isEmpty { clearClaimedIfCurrent(token) }
+                if !isCurrent(token) { return .superseded }
+                return unconfirmed.isEmpty ? .automatic : .externalTakeoverUnconfirmed(unrestoredIDs: unconfirmed)
             }
             // For Curve/Auto-Boost, gate hot floor on a fresh sample (#520), record live actual entry floor independently
             // of temporary 80% hot floor (#487/#497/#521/#529), and preserve faster manual targets on hot jump (#530).
