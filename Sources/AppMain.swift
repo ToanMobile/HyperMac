@@ -97,9 +97,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Start Global Key Interceptor (F1/F2, AltTab, Snapping, Clipboard, Vietnamese Telex)
         KeyInterceptor.shared.start()
 
-        // Start Vietnamese Telex IME & PresenceLock Camera Auto-Lock
+        // Start Vietnamese Telex IME, PresenceLock Camera Auto-Lock & Caffeinate (default ON)
         VietnameseTelexManager.shared.start()
         PresenceLockManager.shared.startIfEnabled()
+        CaffeinateManager.shared.startIfEnabled()
 
         // Eagerly initialize Managers
         _ = ClipboardManager.shared
@@ -126,6 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        CaffeinateManager.shared.stopSync()
         PresenceLockManager.shared.stopSync()
         VietnameseTelexManager.shared.stop()
         AppAudioMixerManager.shared.teardownAllTapsSync()

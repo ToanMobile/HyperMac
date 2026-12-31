@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
+import IOKit.pwr_mgt
 import Testing
 @testable import HyperMac
 
@@ -830,6 +831,80 @@ struct PresenceLockIntegrationTests {
         hasHardware = false
         pm.refreshStatus()
         #expect(pm.needsCamera == false)
+    }
+
+    @Test @MainActor func caffeinateDefaultsToEnabledPersistsManualToggleAndPreservesPreferenceOnQuit() {
+        let suite = "com.opensource.hypermac.tests.caffeinate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var createdCount = 0
+        var releasedIDs: [IOPMAssertionID] = []
+        var nextID: IOPMAssertionID = 100
+
+        let makeManager = {
+            CaffeinateManager(
+                defaults: defaults,
+                observeAppTermination: false,
+                createAssertion: {
+                    createdCount += 1
+                    nextID += 1
+                    return nextID
+                },
+                releaseAssertion: { id in
+                    releasedIDs.append(id)
+                    return true
+                }
+            )
+        }
+
+        // Fresh UserDefaults: enabled by default on launch
+        let mgr1 = makeManager()
+        #expect(mgr1.isPreferredEnabled == true)
+        mgr1.startIfEnabled()
+        #expect(mgr1.isActive == true)
+        #expect(mgr1.selectedDuration == .indefinite)
+        #expect(mgr1.remainingFormatted == "∞")
+        #expect(createdCount == 1)
+
+        // App termination releases assertion but preserves default-on preference for next launch
+        mgr1.stopSync()
+        #expect(mgr1.isActive == false)
+        #expect(releasedIDs == [101])
+        #expect(mgr1.isPreferredEnabled == true)
+
+        // Relaunch activates again automatically
+        let mgr2 = makeManager()
+        mgr2.startIfEnabled()
+        #expect(mgr2.isActive == true)
+        #expect(createdCount == 2)
+
+        // User manually toggles OFF -> persisted so next launch stays OFF
+        mgr2.toggle()
+        #expect(mgr2.isActive == false)
+        #expect(mgr2.isPreferredEnabled == false)
+        #expect(releasedIDs == [101, 102])
+
+        let mgr3 = makeManager()
+        mgr3.startIfEnabled()
+        #expect(mgr3.isActive == false)
+        #expect(createdCount == 2)
+
+        // User toggles back ON -> persisted
+        mgr3.toggle()
+        #expect(mgr3.isActive == true)
+        #expect(mgr3.isPreferredEnabled == true)
+        mgr3.stopSync()
+
+        // Failed assertion creation must not mark isActive = true
+        let failingMgr = CaffeinateManager(
+            defaults: defaults,
+            observeAppTermination: false,
+            createAssertion: { nil },
+            releaseAssertion: { _ in true }
+        )
+        failingMgr.startIfEnabled()
+        #expect(failingMgr.isActive == false)
     }
 
     @Test func appVersionMatchesBuildScriptAndAuthorFilesRemoved() throws {
