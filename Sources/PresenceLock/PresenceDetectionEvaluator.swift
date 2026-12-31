@@ -25,9 +25,9 @@ public struct FrameDetections: Equatable, Sendable {
 }
 
 public struct PresenceDetectionEvaluator: Sendable {
-    public static let defaultMinHumanConfidence: Float = 0.55
-    public static let defaultMinHumanArea: Double = 0.08
-    public static let defaultHorizontalCenterRange: ClosedRange<Double> = 0.10...0.90
+    public static let defaultMinHumanConfidence: Float = 0.5
+    public static let defaultMinHumanArea: Double = 0.02
+    public static let defaultHorizontalCenterRange: ClosedRange<Double> = 0.0...1.0
 
     public let minHumanConfidence: Float
     public let minHumanArea: Double

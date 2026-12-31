@@ -684,21 +684,29 @@ struct PresenceLockIntegrationTests {
 
         #expect(evaluator.evaluate(FrameDetections(humans: [])) == .absent)
 
-        let valid = HumanDetectionCandidate(confidence: 0.85, boundingBoxArea: 0.25, centerX: 0.5)
-        #expect(evaluator.evaluate(FrameDetections(humans: [valid])) == .present(humanCount: 1))
+        let validCenter = HumanDetectionCandidate(confidence: 0.85, boundingBoxArea: 0.25, centerX: 0.5)
+        let validDistant = HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.06, centerX: 0.5)
+        let validDistantSmall = HumanDetectionCandidate(confidence: 0.95, boundingBoxArea: 0.07, centerX: 0.5)
+        let validEdgeAndMidConfidence = HumanDetectionCandidate(confidence: 0.50, boundingBoxArea: 0.03, centerX: 0.05)
+        let validRightEdge = HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 0.95)
+        #expect(evaluator.evaluate(FrameDetections(humans: [validCenter])) == .present(humanCount: 1))
+        #expect(evaluator.evaluate(FrameDetections(humans: [validDistant])) == .present(humanCount: 1))
+        #expect(evaluator.evaluate(FrameDetections(humans: [validDistantSmall])) == .present(humanCount: 1))
+        #expect(evaluator.evaluate(FrameDetections(humans: [validEdgeAndMidConfidence])) == .present(humanCount: 1))
+        #expect(evaluator.evaluate(FrameDetections(humans: [validRightEdge])) == .present(humanCount: 1))
 
-        // Low confidence, too small, out of horizontal bounds, or non-finite values are rejected
+        // Low confidence, tiny background noise, out-of-frame center, or non-finite values are rejected
         let rejected = [
             HumanDetectionCandidate(confidence: 0.40, boundingBoxArea: 0.25, centerX: 0.5),
-            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.03, centerX: 0.5),
-            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 0.05),
-            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 0.95),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.005, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: -0.05),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 1.05),
             HumanDetectionCandidate(confidence: .nan, boundingBoxArea: 0.25, centerX: 0.5),
             HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: .infinity, centerX: 0.5),
             HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: .nan),
         ]
         #expect(evaluator.evaluate(FrameDetections(humans: rejected)) == .absent)
-        #expect(evaluator.evaluate(FrameDetections(humans: rejected + [valid])) == .present(humanCount: 1))
+        #expect(evaluator.evaluate(FrameDetections(humans: rejected + [validDistant])) == .present(humanCount: 1))
     }
 
     @Test func visionFrameAnalyzerRunsHumanDetectionOnBlankImage() throws {
