@@ -707,6 +707,19 @@ struct PresenceLockIntegrationTests {
         ]
         #expect(evaluator.evaluate(FrameDetections(humans: rejected)) == .absent)
         #expect(evaluator.evaluate(FrameDetections(humans: rejected + [validDistant])) == .present(humanCount: 1))
+
+        // Close-up seating where upper-body detector misses shoulders but face/head is visible
+        let closeUpFace = HumanDetectionCandidate(confidence: 0.75, boundingBoxArea: 0.012, centerX: 0.5)
+        #expect(evaluator.evaluate(FrameDetections(humans: [], faces: [closeUpFace])) == .present(humanCount: 1))
+        // Both detectors seeing the same person counts as 1, not 2
+        #expect(evaluator.evaluate(FrameDetections(humans: [validCenter], faces: [closeUpFace])) == .present(humanCount: 1))
+        // Tiny/low-confidence face noise is still rejected
+        let rejectedFaces = [
+            HumanDetectionCandidate(confidence: 0.40, boundingBoxArea: 0.05, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.002, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.05, centerX: 1.2),
+        ]
+        #expect(evaluator.evaluate(FrameDetections(humans: rejected, faces: rejectedFaces)) == .absent)
     }
 
     @Test func visionFrameAnalyzerRunsHumanDetectionOnBlankImage() throws {

@@ -18,49 +18,74 @@ public struct HumanDetectionCandidate: Equatable, Sendable {
 
 public struct FrameDetections: Equatable, Sendable {
     public let humans: [HumanDetectionCandidate]
+    public let faces: [HumanDetectionCandidate]
 
-    public init(humans: [HumanDetectionCandidate] = []) {
+    public init(
+        humans: [HumanDetectionCandidate] = [],
+        faces: [HumanDetectionCandidate] = []
+    ) {
         self.humans = humans
+        self.faces = faces
     }
 }
 
 public struct PresenceDetectionEvaluator: Sendable {
     public static let defaultMinHumanConfidence: Float = 0.5
     public static let defaultMinHumanArea: Double = 0.02
+    public static let defaultMinFaceConfidence: Float = 0.5
+    public static let defaultMinFaceArea: Double = 0.005
     public static let defaultHorizontalCenterRange: ClosedRange<Double> = 0.0...1.0
 
     public let minHumanConfidence: Float
     public let minHumanArea: Double
+    public let minFaceConfidence: Float
+    public let minFaceArea: Double
     public let horizontalCenterRange: ClosedRange<Double>
 
     public init(
         minHumanConfidence: Float = PresenceDetectionEvaluator.defaultMinHumanConfidence,
         minHumanArea: Double = PresenceDetectionEvaluator.defaultMinHumanArea,
+        minFaceConfidence: Float = PresenceDetectionEvaluator.defaultMinFaceConfidence,
+        minFaceArea: Double = PresenceDetectionEvaluator.defaultMinFaceArea,
         horizontalCenterRange: ClosedRange<Double> = PresenceDetectionEvaluator.defaultHorizontalCenterRange
     ) {
         self.minHumanConfidence = minHumanConfidence
         self.minHumanArea = minHumanArea
+        self.minFaceConfidence = minFaceConfidence
+        self.minFaceArea = minFaceArea
         self.horizontalCenterRange = horizontalCenterRange
     }
 
     public func evaluate(_ detections: FrameDetections) -> PresenceCheckOutcome {
         let validHumans = detections.humans.filter { human in
-            guard human.confidence.isFinite, human.confidence >= minHumanConfidence else {
-                return false
-            }
-            guard human.boundingBoxArea.isFinite, human.boundingBoxArea >= minHumanArea else {
-                return false
-            }
-            guard human.centerX.isFinite, horizontalCenterRange.contains(human.centerX) else {
-                return false
-            }
-            return true
+            isValidCandidate(human, minConfidence: minHumanConfidence, minArea: minHumanArea)
+        }
+        let validFaces = detections.faces.filter { face in
+            isValidCandidate(face, minConfidence: minFaceConfidence, minArea: minFaceArea)
         }
 
-        if !validHumans.isEmpty {
-            return .present(humanCount: validHumans.count)
+        let detectedCount = max(validHumans.count, validFaces.count)
+        if detectedCount > 0 {
+            return .present(humanCount: detectedCount)
         }
         return .absent
+    }
+
+    private func isValidCandidate(
+        _ candidate: HumanDetectionCandidate,
+        minConfidence: Float,
+        minArea: Double
+    ) -> Bool {
+        guard candidate.confidence.isFinite, candidate.confidence >= minConfidence else {
+            return false
+        }
+        guard candidate.boundingBoxArea.isFinite, candidate.boundingBoxArea >= minArea else {
+            return false
+        }
+        guard candidate.centerX.isFinite, horizontalCenterRange.contains(candidate.centerX) else {
+            return false
+        }
+        return true
     }
 }
 
