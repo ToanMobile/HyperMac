@@ -854,7 +854,8 @@ struct PresenceLockIntegrationTests {
                 releaseAssertion: { id in
                     releasedIDs.append(id)
                     return true
-                }
+                },
+                onTimerExpired: {}
             )
         }
 
@@ -890,11 +891,43 @@ struct PresenceLockIntegrationTests {
         #expect(mgr3.isActive == false)
         #expect(createdCount == 2)
 
-        // User toggles back ON -> persisted
+        // While OFF, selecting timed 15m and turning ON must NOT persist indefinite-on
+        mgr3.setDuration(.min15)
         mgr3.toggle()
         #expect(mgr3.isActive == true)
-        #expect(mgr3.isPreferredEnabled == true)
-        mgr3.stopSync()
+        #expect(mgr3.isPreferredEnabled == false)
+        // Simulate timer expiry -> disables and keeps preference OFF across relaunch
+        mgr3.remainingSeconds = 1
+        mgr3.tick()
+        #expect(mgr3.isActive == false)
+        #expect(mgr3.isPreferredEnabled == false)
+
+        let mgr4 = makeManager()
+        mgr4.startIfEnabled()
+        #expect(mgr4.isActive == false)
+
+        // Switching back to indefinite and toggling ON persists again
+        mgr4.setDuration(.indefinite)
+        mgr4.toggle()
+        #expect(mgr4.isActive == true)
+        #expect(mgr4.isPreferredEnabled == true)
+
+        // Switching active indefinite session to timed 15m and letting it expire turns OFF across relaunch
+        mgr4.setDuration(.min15)
+        mgr4.remainingSeconds = 1
+        mgr4.tick()
+        #expect(mgr4.isActive == false)
+        #expect(mgr4.isPreferredEnabled == false)
+
+        let mgr5 = makeManager()
+        mgr5.startIfEnabled()
+        #expect(mgr5.isActive == false)
+
+        // Turn back ON indefinitely to verify failed assertion path below has preferred = true
+        mgr5.setDuration(.indefinite)
+        mgr5.toggle()
+        #expect(mgr5.isPreferredEnabled == true)
+        mgr5.stopSync()
 
         // Failed assertion creation must not mark isActive = true
         let failingMgr = CaffeinateManager(

@@ -39,6 +39,7 @@ public class CaffeinateManager: ObservableObject {
     private let defaults: UserDefaults
     private let createAssertion: () -> IOPMAssertionID?
     private let releaseAssertion: (IOPMAssertionID) -> Bool
+    private let onTimerExpired: () -> Void
     private var assertionID: IOPMAssertionID = 0
     private var countdownTimer: Timer?
     private var terminateObserver: NSObjectProtocol?
@@ -47,9 +48,16 @@ public class CaffeinateManager: ObservableObject {
         defaults: UserDefaults = .standard,
         observeAppTermination: Bool = true,
         createAssertion: (() -> IOPMAssertionID?)? = nil,
-        releaseAssertion: ((IOPMAssertionID) -> Bool)? = nil
+        releaseAssertion: ((IOPMAssertionID) -> Bool)? = nil,
+        onTimerExpired: (() -> Void)? = nil
     ) {
         self.defaults = defaults
+        self.onTimerExpired = onTimerExpired ?? {
+            let script = "display notification \"Hết thời gian hẹn giờ giữ màn hình. Màn hình đã trở lại chế độ ngủ bình thường của macOS.\" with title \"☕️ Chống sleep màn kết thúc\""
+            DispatchQueue.global(qos: .utility).async {
+                _ = shell("osascript -e '\(script)'")
+            }
+        }
         self.createAssertion = createAssertion ?? {
             var id: IOPMAssertionID = 0
             let type = kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString
@@ -139,7 +147,7 @@ public class CaffeinateManager: ObservableObject {
         self.remainingSeconds = duration.rawValue
         updateRemainingFormatted()
 
-        if persistPreference {
+        if persistPreference && duration == .indefinite {
             defaults.set(true, forKey: Self.enabledKey)
         }
 
@@ -185,19 +193,15 @@ public class CaffeinateManager: ObservableObject {
         }
     }
 
-    private func tick() {
+    internal func tick() {
         guard isActive, selectedDuration != .indefinite else { return }
 
         if remainingSeconds > 1 {
             remainingSeconds -= 1
             updateRemainingFormatted()
         } else {
-            disable(persistPreference: false)
-            // Send user notification when timer expires
-            let script = "display notification \"Hết thời gian hẹn giờ giữ màn hình. Màn hình đã trở lại chế độ ngủ bình thường của macOS.\" with title \"☕️ Chống sleep màn kết thúc\""
-            DispatchQueue.global(qos: .utility).async {
-                _ = shell("osascript -e '\(script)'")
-            }
+            disable(persistPreference: true)
+            onTimerExpired()
         }
     }
 
