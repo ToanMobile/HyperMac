@@ -1,7 +1,7 @@
 import Foundation
 
 public enum PresenceCheckOutcome: Equatable, Sendable {
-    case present(faceCount: Int, humanCount: Int)
+    case present(humanCount: Int)
     case absent
     case permissionDenied
     case error(String)

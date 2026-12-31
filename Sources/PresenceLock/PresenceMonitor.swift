@@ -533,9 +533,9 @@ public final class PresenceMonitor {
         }
 
         switch outcome {
-        case .present(let faceCount, let humanCount):
+        case .present(let humanCount):
             lastFailureMessage = nil
-            lastMessage = "Có người ngồi tại bàn (\(faceCount) khuôn mặt, \(humanCount) thân trên)."
+            lastMessage = "Có người ngồi tại bàn (\(humanCount) người)."
             state = .monitoring
             scheduleNextCheck()
             emitSnapshot()

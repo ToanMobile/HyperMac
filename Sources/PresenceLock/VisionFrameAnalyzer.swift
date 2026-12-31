@@ -21,28 +21,18 @@ public struct VisionFrameAnalyzer: Sendable {
     }
 
     private func performRequests(on handler: VNImageRequestHandler) throws -> PresenceCheckOutcome {
-        let faceRequest = VNDetectFaceRectanglesRequest()
         let humanRequest = VNDetectHumanRectanglesRequest()
         humanRequest.upperBodyOnly = true
-        try handler.perform([faceRequest, humanRequest])
+        try handler.perform([humanRequest])
 
-        let faces = (faceRequest.results ?? []).map { observation in
-            FaceDetectionCandidate(
-                confidence: observation.confidence,
-                boundingBoxArea: Double(observation.boundingBox.width * observation.boundingBox.height),
-                centerX: Double(observation.boundingBox.midX),
-                yawRadians: observation.yaw?.doubleValue
-            )
-        }
-
-        let upperBodies = (humanRequest.results ?? []).map { observation in
-            UpperBodyDetectionCandidate(
+        let humans = (humanRequest.results ?? []).map { observation in
+            HumanDetectionCandidate(
                 confidence: observation.confidence,
                 boundingBoxArea: Double(observation.boundingBox.width * observation.boundingBox.height),
                 centerX: Double(observation.boundingBox.midX)
             )
         }
 
-        return evaluator.evaluate(FrameDetections(faces: faces, upperBodies: upperBodies))
+        return evaluator.evaluate(FrameDetections(humans: humans))
     }
 }

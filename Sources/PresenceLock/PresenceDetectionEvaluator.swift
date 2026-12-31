@@ -1,25 +1,6 @@
 import Foundation
 
-public struct FaceDetectionCandidate: Equatable, Sendable {
-    public let confidence: Float
-    public let boundingBoxArea: Double
-    public let centerX: Double
-    public let yawRadians: Double?
-
-    public init(
-        confidence: Float,
-        boundingBoxArea: Double,
-        centerX: Double,
-        yawRadians: Double?
-    ) {
-        self.confidence = confidence
-        self.boundingBoxArea = boundingBoxArea
-        self.centerX = centerX
-        self.yawRadians = yawRadians
-    }
-}
-
-public struct UpperBodyDetectionCandidate: Equatable, Sendable {
+public struct HumanDetectionCandidate: Equatable, Sendable {
     public let confidence: Float
     public let boundingBoxArea: Double
     public let centerX: Double
@@ -36,91 +17,48 @@ public struct UpperBodyDetectionCandidate: Equatable, Sendable {
 }
 
 public struct FrameDetections: Equatable, Sendable {
-    public let faces: [FaceDetectionCandidate]
-    public let upperBodies: [UpperBodyDetectionCandidate]
+    public let humans: [HumanDetectionCandidate]
 
-    public init(
-        faces: [FaceDetectionCandidate],
-        upperBodies: [UpperBodyDetectionCandidate] = []
-    ) {
-        self.faces = faces
-        self.upperBodies = upperBodies
+    public init(humans: [HumanDetectionCandidate] = []) {
+        self.humans = humans
     }
 }
 
 public struct PresenceDetectionEvaluator: Sendable {
-    public static let defaultMinFaceConfidence: Float = 0.5
-    public static let defaultMinFaceArea: Double = 0.010
+    public static let defaultMinHumanConfidence: Float = 0.55
+    public static let defaultMinHumanArea: Double = 0.08
     public static let defaultHorizontalCenterRange: ClosedRange<Double> = 0.10...0.90
-    public static let defaultMaxYawRadians: Double? = nil
-    public static let defaultMinUpperBodyConfidence: Float = 0.55
-    public static let defaultMinUpperBodyArea: Double = 0.08
 
-    public let minFaceConfidence: Float
-    public let minFaceArea: Double
+    public let minHumanConfidence: Float
+    public let minHumanArea: Double
     public let horizontalCenterRange: ClosedRange<Double>
-    public let maxYawRadians: Double?
-    public let enableUpperBodyFallback: Bool
-    public let minUpperBodyConfidence: Float
-    public let minUpperBodyArea: Double
 
     public init(
-        minFaceConfidence: Float = PresenceDetectionEvaluator.defaultMinFaceConfidence,
-        minFaceArea: Double = PresenceDetectionEvaluator.defaultMinFaceArea,
-        horizontalCenterRange: ClosedRange<Double> = PresenceDetectionEvaluator.defaultHorizontalCenterRange,
-        maxYawRadians: Double? = PresenceDetectionEvaluator.defaultMaxYawRadians,
-        enableUpperBodyFallback: Bool = true,
-        minUpperBodyConfidence: Float = PresenceDetectionEvaluator.defaultMinUpperBodyConfidence,
-        minUpperBodyArea: Double = PresenceDetectionEvaluator.defaultMinUpperBodyArea
+        minHumanConfidence: Float = PresenceDetectionEvaluator.defaultMinHumanConfidence,
+        minHumanArea: Double = PresenceDetectionEvaluator.defaultMinHumanArea,
+        horizontalCenterRange: ClosedRange<Double> = PresenceDetectionEvaluator.defaultHorizontalCenterRange
     ) {
-        self.minFaceConfidence = minFaceConfidence
-        self.minFaceArea = minFaceArea
+        self.minHumanConfidence = minHumanConfidence
+        self.minHumanArea = minHumanArea
         self.horizontalCenterRange = horizontalCenterRange
-        self.maxYawRadians = maxYawRadians.map { max(0, $0) }
-        self.enableUpperBodyFallback = enableUpperBodyFallback
-        self.minUpperBodyConfidence = minUpperBodyConfidence
-        self.minUpperBodyArea = minUpperBodyArea
     }
 
     public func evaluate(_ detections: FrameDetections) -> PresenceCheckOutcome {
-        let validFaces = detections.faces.filter { face in
-            guard face.confidence.isFinite, face.confidence >= minFaceConfidence else {
+        let validHumans = detections.humans.filter { human in
+            guard human.confidence.isFinite, human.confidence >= minHumanConfidence else {
                 return false
             }
-            guard face.boundingBoxArea.isFinite, face.boundingBoxArea >= minFaceArea else {
+            guard human.boundingBoxArea.isFinite, human.boundingBoxArea >= minHumanArea else {
                 return false
             }
-            guard face.centerX.isFinite, horizontalCenterRange.contains(face.centerX) else {
+            guard human.centerX.isFinite, horizontalCenterRange.contains(human.centerX) else {
                 return false
-            }
-            if let maxYaw = maxYawRadians {
-                guard let yaw = face.yawRadians, yaw.isFinite, abs(yaw) <= maxYaw else {
-                    return false
-                }
             }
             return true
         }
 
-        let validBodies: [UpperBodyDetectionCandidate]
-        if enableUpperBodyFallback {
-            validBodies = detections.upperBodies.filter { body in
-                guard body.confidence.isFinite, body.confidence >= minUpperBodyConfidence else {
-                    return false
-                }
-                guard body.boundingBoxArea.isFinite, body.boundingBoxArea >= minUpperBodyArea else {
-                    return false
-                }
-                guard body.centerX.isFinite, horizontalCenterRange.contains(body.centerX) else {
-                    return false
-                }
-                return true
-            }
-        } else {
-            validBodies = []
-        }
-
-        if !validFaces.isEmpty || !validBodies.isEmpty {
-            return .present(faceCount: validFaces.count, humanCount: validBodies.count)
+        if !validHumans.isEmpty {
+            return .present(humanCount: validHumans.count)
         }
         return .absent
     }

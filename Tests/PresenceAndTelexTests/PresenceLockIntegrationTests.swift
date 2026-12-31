@@ -672,10 +672,53 @@ struct PresenceLockIntegrationTests {
         #expect(monitor.snapshot.lastFailureMessage?.contains("Accessibility denied") == true)
 
         // Successful presence check clears the failure
-        checker.outcome = .present(faceCount: 1, humanCount: 1)
+        checker.outcome = .present(humanCount: 1)
         monitor.checkNow()
         for _ in 0..<6 { await Task.yield() }
         #expect(monitor.snapshot.lastFailureMessage == nil)
+        #expect(monitor.snapshot.lastMessage == "Có người ngồi tại bàn (1 người).")
+    }
+
+    @Test func presenceDetectionEvaluatorChecksHumanOnly() {
+        let evaluator = PresenceDetectionEvaluator()
+
+        #expect(evaluator.evaluate(FrameDetections(humans: [])) == .absent)
+
+        let valid = HumanDetectionCandidate(confidence: 0.85, boundingBoxArea: 0.25, centerX: 0.5)
+        #expect(evaluator.evaluate(FrameDetections(humans: [valid])) == .present(humanCount: 1))
+
+        // Low confidence, too small, out of horizontal bounds, or non-finite values are rejected
+        let rejected = [
+            HumanDetectionCandidate(confidence: 0.40, boundingBoxArea: 0.25, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.03, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 0.05),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: 0.95),
+            HumanDetectionCandidate(confidence: .nan, boundingBoxArea: 0.25, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: .infinity, centerX: 0.5),
+            HumanDetectionCandidate(confidence: 0.90, boundingBoxArea: 0.25, centerX: .nan),
+        ]
+        #expect(evaluator.evaluate(FrameDetections(humans: rejected)) == .absent)
+        #expect(evaluator.evaluate(FrameDetections(humans: rejected + [valid])) == .present(humanCount: 1))
+    }
+
+    @Test func visionFrameAnalyzerRunsHumanDetectionOnBlankImage() throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try #require(CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 0.2, green: 0.2, blue: 0.2, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+        let blankImage = try #require(context.makeImage())
+
+        let analyzer = VisionFrameAnalyzer()
+        let outcome = try analyzer.analyze(cgImage: blankImage)
+        #expect(outcome == .absent)
     }
 
     @Test @MainActor func launchAtLoginManagerSerializesCheckAndSetEnabled() async {
@@ -826,7 +869,7 @@ private final class MockSlowAbsentChecker: PresenceChecking, @unchecked Sendable
 private struct MockAuthorizedChecker: PresenceChecking {
     func currentPermissionStatus() -> CameraPermissionStatus { .authorized }
     func requestPermission() async -> Bool { true }
-    func checkPresence() async -> PresenceCheckOutcome { .present(faceCount: 1, humanCount: 1) }
+    func checkPresence() async -> PresenceCheckOutcome { .present(humanCount: 1) }
 }
 
 @MainActor
@@ -910,7 +953,7 @@ private final class MockDelayedPermissionChecker: PresenceChecking, @unchecked S
     }
 
     func checkPresence() async -> PresenceCheckOutcome {
-        .present(faceCount: 1, humanCount: 1)
+        .present(humanCount: 1)
     }
 }
 
