@@ -379,3 +379,7 @@ Khuyến nghị (chưa bắt buộc, làm khi cần siết):
 
 ### 9.6. Bản build cục bộ: tắt cập nhật tự động
 - `UpdateManager.updatesDisabled = true`: không kiểm tra/tải cập nhật (không có kết nối mạng nào của app). Lý do: updater không kiểm chữ ký, URL tải lấy từ `version.json`, file tạm ở `/tmp`. Đặt `false` để bật lại — quyết định của người dùng khi commit/phát hành.
+
+## Phiên cloud
+
+Phiên cloud (biến môi trường `CLAUDE_CODE_REMOTE=true`): viết code, chạy test rồi chỉ đẩy nhánh làm việc; không đẩy và không gộp vào nhánh `main`. Soát và gộp làm trên máy Mac qua `aar`. Phiên chạy trên máy Mac giữ cách đẩy và gộp như cũ.
